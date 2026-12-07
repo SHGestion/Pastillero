@@ -839,7 +839,7 @@ function renderAjustes() {
   const perm = 'Notification' in window ? Notification.permission : 'unsupported';
   const permTxt = { granted: '✓ Activados', denied: 'Bloqueados en el teléfono', default: 'Sin activar', unsupported: 'No disponibles en este navegador' }[perm];
   let h = `<h2>Recordatorios</h2><div class="card">
-    <div class="set"><div class="t">Avisos (también con la app cerrada)</div><div class="d">Estado: <b>${pushOn() ? (S.push.err ? '⚠ ' + esc(S.push.err) : '✓ Activados' + (S.push.last ? ' · sincronizado ' + esc(hm(new Date(S.push.last))) : '')) : permTxt === '✓ Activados' ? 'Permiso dado, falta activar' : permTxt}</b>. Llegan a la hora de cada toma, de nuevo a los 15 minutos si no la registras, antes de tus citas y cuando queda poco stock.</div>
+    <div class="set"><div class="t">Avisos (también con la app cerrada)</div><div class="d">Estado: <b>${pushOn() ? (S.push.err ? '⚠ ' + esc(S.push.err) : '✓ Activados' + (S.push.last ? ' · sincronizado ' + esc(hm(new Date(S.push.last))) : '')) : permTxt === '✓ Activados' ? 'Permiso dado, falta activar' : permTxt}</b>. Llegan a la hora de cada toma, se repiten hasta que la registras, antes de tus citas y cuando queda poco stock.</div>
       <div class="acts">${perm !== 'denied' && perm !== 'unsupported' ? `<button class="btn sm ${pushOn() ? 'ghost' : 'pri'}" id="aNotif">${pushOn() ? 'Reactivar' : 'Activar avisos'}</button>` : ''}${pushOn() ? '<button class="btn sm pri" id="aTest">Probar con la app cerrada</button>' : ''}</div>
       <div class="d" style="margin-top:8px">Los textos de los avisos se arman en tu teléfono: al servicio de avisos solo se le envían las horas, nunca nombres de medicamentos ni citas.</div>
       ${perm === 'denied' ? '<div class="d" style="margin-top:8px">Actívalos en Ajustes del teléfono › Notificaciones › Pastillero.</div>' : ''}
@@ -1558,6 +1558,7 @@ function upcomingItems() {
       out.push({ at: f, title: `${ty.i} ${a.title}${who(a.profileId)}`, body: `${rel}${a.time ? ' a las ' + a.time : ''}${a.place ? ' · ' + a.place : ''}${a.prep ? ' · ' + a.prep : ''}`, tag: 'appt-' + a.id });
     }
   }
+  if (S.push && S.push.pingAt > now - 120000) out.push({ at: S.push.pingAt, title: '🔔 Aviso inmediato de Pastillero', body: 'La conexión de avisos funciona ✓', tag: 'ping' });
   if (S.push && S.push.testAt > now) out.push({ at: S.push.testAt, title: '💊 Prueba de Pastillero', body: 'Si ves esto con la app cerrada, los avisos funcionan ✓', tag: 'test' });
   return out.sort((a, b) => a.at - b.at).slice(0, 900);
 }
@@ -1567,10 +1568,13 @@ async function getSub(create) {
   if (!('serviceWorker' in navigator) || !('PushManager' in window)) return null;
   const reg = await navigator.serviceWorker.ready;
   let sub = await reg.pushManager.getSubscription();
-  if (!sub && create) {
+  if (create) {
     const r = await fetch(pushUrl() + '/vapid'); if (!r.ok) throw new Error('el servicio de avisos no responde (' + r.status + ')');
     const { publicKey } = await r.json();
-    sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64uToBytes(publicKey) });
+    // si el teléfono quedó registrado con otra clave, se vuelve a registrar con la del servicio
+    const cur = sub && sub.options && sub.options.applicationServerKey ? btoa(String.fromCharCode(...new Uint8Array(sub.options.applicationServerKey))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '') : '';
+    if (sub && cur !== publicKey) { try { await sub.unsubscribe(); } catch (e) { } sub = null; }
+    if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64uToBytes(publicKey) });
   }
   return sub;
 }
@@ -1607,11 +1611,20 @@ async function enablePush() {
   render();
 }
 async function testPush() {
-  // aviso de prueba a las 2 minutos (en un minuto exacto), para alcanzar a cerrar la app
-  S.push.testAt = Math.floor(Date.now() / 60000) * 60000 + 2 * 60000; saveQuiet();
+  openSheet('Prueba de avisos', '<div class="spin"></div><p class="muted" style="text-align:center">Revisando el registro y enviando un aviso de prueba…</p>');
+  // 1) revisa que el registro use la clave correcta del servicio
+  try { await getSub(true); } catch (e) { return openSheet('Prueba de avisos', `<p style="margin-top:0">⚠ No se pudo revisar el registro: ${esc(e.message || e)}</p>`); }
+  // 2) aviso inmediato (con la app abierta igual debe aparecer en la barra de notificaciones)
+  S.push.pingAt = Date.now(); S.push.testAt = Math.floor(Date.now() / 60000) * 60000 + 2 * 60000; saveQuiet();
   await pushSync();
-  if (S.push.err) return toast(S.push.err);
-  openSheet('Prueba de avisos', `<p style="margin-top:0">Listo. A las <b>${hm(new Date(S.push.testAt))}</b> llegará un aviso de prueba.</p>
+  if (S.push.err) return openSheet('Prueba de avisos', `<p style="margin-top:0">⚠ ${esc(S.push.err)}</p>`);
+  let ping = null;
+  try { ping = await (await fetch(pushUrl() + '/ping', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: S.push.id }) })).json(); }
+  catch (e) { ping = { ok: false, error: 'sin conexión con el servicio' }; }
+  const pingTxt = ping.ok ? '✓ El servicio envió el aviso inmediato y Google lo aceptó.'
+    : `⚠ El envío falló: ${esc(ping.error || ('respuesta ' + ping.status + ' ' + (ping.text || '')))}`;
+  openSheet('Prueba de avisos', `<div class="alert ${ping.ok ? 'info' : 'bad'}" style="margin:0 0 12px"><div>${pingTxt}</div></div>
+    <p style="margin-top:0">1) Ahora mismo debería aparecer "🔔 Aviso inmediato" en la barra de notificaciones.<br>2) A las <b>${hm(new Date(S.push.testAt))}</b> llegará un segundo aviso de prueba.</p>
     <p><b>Cierra la app ahora</b> (deslízala fuera de las apps recientes) y bloquea el teléfono. Si el aviso aparece, todo funciona.</p>
     <p class="small muted">Puede tardar hasta un minuto más. Si no llega, revisa que el ahorro de batería no esté limitando a la app.</p>
     <button class="btn pri block" id="tOk">Entendido</button>`, s => s.querySelector('#tOk').onclick = closeSheet);
