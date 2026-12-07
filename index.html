@@ -276,7 +276,8 @@ const UNITS = {
 };
 const VERBS = { inhalación: ['Inhalar', 'Inhalado'], aplicación: ['Aplicar', 'Aplicado'], parche: ['Aplicar', 'Aplicado'], ampolla: ['Aplicar', 'Aplicado'], UI: ['Aplicar', 'Aplicado'] };
 const verb = m => { const v = VERBS[m && m.unit] || ['Tomar', 'Tomado']; return { act: v[0], done: v[1] }; };
-const EARLY_MIN = 30; // minutos antes de la hora en que se habilita el botón
+const EARLY_MIN = 30;
+const insistEvery = () => Number(S.settings.insistEvery || 5), insistFor = () => Number(S.settings.insistFor || 60); // minutos antes de la hora en que se habilita el botón
 const qty = (n, unit) => `${num(n)} ${Number(n) === 1 ? unit : (UNITS[unit] || unit)}`;
 
 // ---------- estado ----------
@@ -304,6 +305,7 @@ function save() {
   try { localStorage.setItem(KEY, JSON.stringify(S)); }
   catch (e) { toast('No se pudo guardar en este dispositivo'); }
   logIdx = null;
+  if (typeof schedulePushSync === 'function') schedulePushSync();
 }
 const profile = () => S.profiles.find(p => p.id === S.active);
 const myMeds = () => S.meds.filter(m => m.profileId === S.active);
@@ -502,8 +504,10 @@ function renderHoy() {
 
   if (isToday) {
     // alertas
-    if ('Notification' in window && Notification.permission === 'default')
-      h += `<div class="alert info"><div class="grow"><b>Activa los avisos</b><br>Para que el teléfono te recuerde cada toma.</div><button class="btn sm pri" id="askNotif">Activar</button></div>`;
+    if (!pushOn() && 'Notification' in window && Notification.permission !== 'denied')
+      h += `<div class="alert ${S.push && S.push.err ? 'warn' : 'info'}"><div class="grow"><b>Activa los avisos</b><br>${S.push && S.push.err ? esc(S.push.err) : 'Para que el teléfono te avise aunque la app esté cerrada.'}</div><button class="btn sm pri" id="askNotif">Activar</button></div>`;
+    else if (pushOn() && S.push.err)
+      h += `<div class="alert warn"><div class="grow"><b>Avisos sin sincronizar.</b> ${esc(S.push.err)}</div></div>`;
     for (const m of meds) {
       const st = stockStatus(m);
       if (st.level === 'warn' || st.level === 'bad')
@@ -573,7 +577,10 @@ function doseSheet(key) {
     ${m.notes ? `<div class="alert info" style="margin:0 0 14px">${esc(m.notes)}</div>` : ''}`;
   if (l) {
     body += `<p>${l.status === 'taken' ? `Registrada como <b>${verb(m).done.toLowerCase()}</b> el ${esc(fmtDayShort(new Date(l.takenAt)))} a las <b>${esc(hm(new Date(l.takenAt)))}</b>.` : 'Registrada como <b>omitida</b>.'}</p>
-      <button class="btn bad block" id="dUndo">Deshacer registro</button>`;
+      ${l.status === 'taken' ? `<div class="field" style="margin-top:6px"><label class="l">Corregir la hora en que ${verb(m).act === 'Tomar' ? 'lo tomaste' : verb(m).act === 'Inhalar' ? 'lo inhalaste' : 'lo aplicaste'}</label>
+      <div class="row"><input type="date" class="in" id="eDate" value="${ymd(new Date(l.takenAt))}"><input type="time" class="in" id="eTime" value="${hm(new Date(l.takenAt))}"></div></div>
+      <button class="btn pri block" id="eSave">Guardar hora corregida</button>` : ''}
+      <button class="btn bad block" id="dUndo" style="margin-top:12px">Deshacer registro</button>`;
   } else {
     const early = atTime(parseYmd(ds), t).getTime() - Date.now() > EARLY_MIN * 60000;
     body += `${early ? `<div class="alert info" style="margin:0 0 4px"><div>Aún no es la hora. El botón <b>${verb(m).act}</b> se habilita ${EARLY_MIN} minutos antes de las ${esc(t)}.</div></div>` : `<button class="btn pri block" id="dNow">${verb(m).done} ahora (${nowT})</button>`}
@@ -583,6 +590,11 @@ function doseSheet(key) {
       <button class="btn ghost block" id="dSkip" style="margin-top:12px">Omitir esta dosis</button>`;
   }
   openSheet('Toma', body, s => {
+    s.querySelector('#eSave') && (s.querySelector('#eSave').onclick = () => {
+      const dd = s.querySelector('#eDate').value, tt = s.querySelector('#eTime').value; if (!dd || !tt) return toast('Indica fecha y hora');
+      const w = atTime(parseYmd(dd), tt); if (w.getTime() > Date.now() + 60000) return toast('No puede ser una hora futura');
+      l.takenAt = w.toISOString(); save(); closeSheet(); toast('Hora corregida ✓'); render();
+    });
     s.querySelector('#dUndo') && (s.querySelector('#dUndo').onclick = () => { undoDose(key); closeSheet(); toast('Registro eliminado'); render(); });
     s.querySelector('#dNow') && (s.querySelector('#dNow').onclick = () => { takeDose(key, new Date()); closeSheet(); toast('Toma registrada ✓'); render(); });
     s.querySelector('#dAt') && (s.querySelector('#dAt').onclick = () => {
@@ -827,12 +839,16 @@ function renderAjustes() {
   const perm = 'Notification' in window ? Notification.permission : 'unsupported';
   const permTxt = { granted: '✓ Activados', denied: 'Bloqueados en el teléfono', default: 'Sin activar', unsupported: 'No disponibles en este navegador' }[perm];
   let h = `<h2>Recordatorios</h2><div class="card">
-    <div class="set"><div class="t">Avisos de la app</div><div class="d">Estado: <b>${permTxt}</b>. Suenan a la hora de cada toma y de nuevo a los 15 minutos si no la registras.</div>
-      <div class="acts">${perm === 'default' ? '<button class="btn sm pri" id="aNotif">Activar avisos</button>' : ''}${perm === 'granted' ? '<button class="btn sm ghost" id="aTest">Probar aviso</button>' : ''}</div>
+    <div class="set"><div class="t">Avisos (también con la app cerrada)</div><div class="d">Estado: <b>${pushOn() ? (S.push.err ? '⚠ ' + esc(S.push.err) : '✓ Activados' + (S.push.last ? ' · sincronizado ' + esc(hm(new Date(S.push.last))) : '')) : permTxt === '✓ Activados' ? 'Permiso dado, falta activar' : permTxt}</b>. Llegan a la hora de cada toma, de nuevo a los 15 minutos si no la registras, antes de tus citas y cuando queda poco stock.</div>
+      <div class="acts">${perm !== 'denied' && perm !== 'unsupported' ? `<button class="btn sm ${pushOn() ? 'ghost' : 'pri'}" id="aNotif">${pushOn() ? 'Reactivar' : 'Activar avisos'}</button>` : ''}${pushOn() ? '<button class="btn sm pri" id="aTest">Probar con la app cerrada</button>' : ''}</div>
+      <div class="d" style="margin-top:8px">Los textos de los avisos se arman en tu teléfono: al servicio de avisos solo se le envían las horas, nunca nombres de medicamentos ni citas.</div>
       ${perm === 'denied' ? '<div class="d" style="margin-top:8px">Actívalos en Ajustes del teléfono › Notificaciones › Pastillero.</div>' : ''}
       ${isIOS() && !isStandalone() ? '<div class="d" style="margin-top:8px">En iPhone los avisos solo funcionan si primero instalas la app en la pantalla de inicio (ver abajo).</div>' : ''}</div>
-    <div class="set"><div class="t">Alarmas en el calendario del teléfono <span class="tag ok" style="margin-left:4px">Recomendado</span></div>
-      <div class="d">Los teléfonos no dejan que una app web suene si está cerrada hace rato. Para no depender de eso, exporta tus horarios al calendario: el teléfono hará sonar la alarma siempre, aunque la app esté cerrada. También agrega tus citas pendientes con sus avisos. Incluye un aviso el día en que te quede stock para los días que definiste en cada medicamento (5 por defecto).</div>
+    <div class="set"><div class="t">Insistir hasta que registre la toma</div>
+      <div class="row" style="margin-top:8px;flex-wrap:wrap"><span>Repetir cada</span><select class="in" id="aIe" style="width:auto">${[2, 5, 10, 15].map(n => `<option ${n === insistEvery() ? 'selected' : ''} value="${n}">${n} min</option>`).join('')}</select>
+      <span>durante</span><select class="in" id="aIf" style="width:auto">${[15, 30, 60, 120].map(n => `<option ${n === insistFor() ? 'selected' : ''} value="${n}">${n < 60 ? n + ' min' : n / 60 + ' h'}</option>`).join('')}</select></div></div>
+    <div class="set"><div class="t">Respaldo: alarmas en el calendario del teléfono</div>
+      <div class="d">Opcional. Copia tus horarios al calendario para tener una segunda alarma, por si el teléfono no tiene internet a la hora de la toma. También agrega tus citas pendientes con sus avisos. Incluye un aviso el día en que te quede stock para los días que definiste en cada medicamento (5 por defecto).</div>
       <div class="acts"><button class="btn sm pri" id="aIcs">Agregar al calendario</button></div>
       <div class="d" style="margin-top:6px">${S.calExported ? 'Última exportación: ' + esc(new Date(S.calExported).toLocaleString('es-CL')) + '. ' : ''}Si cambias horarios, borra el calendario anterior y vuelve a exportar.</div></div>
     <div class="set"><div class="t">Sonido del recordatorio</div>
@@ -844,9 +860,11 @@ function renderAjustes() {
         <b>Alarmas del calendario:</b> se cambian en los ajustes de notificaciones de la app Calendario.</div></details></div>
   </div>
 
-  <h2>Lectura de órdenes médicas</h2><div class="card"><div class="set"><div class="t">Servicio de lectura con IA</div>
+  <h2>Servicios en línea</h2><div class="card"><div class="set"><div class="t">Servicio de lectura con IA</div>
     <div class="d">Dirección del servicio que lee las fotos de órdenes y capturas. Déjala como está salvo que te indiquen otra.</div>
-    <input class="in" id="aAi" style="margin-top:10px;font-size:14px" value="${esc(S.settings.aiUrl || DEFAULT_AI)}"></div></div>
+    <input class="in" id="aAi" style="margin-top:10px;font-size:14px" value="${esc(S.settings.aiUrl || DEFAULT_AI)}"></div>
+    <div class="set"><div class="t">Servicio de avisos</div><div class="d">Dirección del servicio que envía los avisos con la app cerrada.</div>
+    <input class="in" id="aPush" style="margin-top:10px;font-size:14px" value="${esc(pushUrl())}"></div></div>
 
   <h2>Personas en este teléfono</h2><div class="card pad">
     <div class="d small muted" style="margin-bottom:6px">Útil si llevas también los medicamentos de un familiar. Cada persona tiene sus propios medicamentos, citas e historial.</div>
@@ -871,10 +889,13 @@ function renderAjustes() {
   $('#view').innerHTML = h;
   $('#aNotif') && ($('#aNotif').onclick = askNotifications);
   $('#instBtn') && ($('#instBtn').onclick = doInstall);
-  $('#aTest') && ($('#aTest').onclick = () => { unlockAudio(); notify('Pastillero', 'Así se verán tus recordatorios 💊', 'test'); });
+  $('#aTest') && ($('#aTest').onclick = testPush);
+  $('#aIe').onchange = e => { S.settings.insistEvery = +e.target.value; save(); toast('Guardado'); };
+  $('#aIf').onchange = e => { S.settings.insistFor = +e.target.value; save(); toast('Guardado'); };
   $('#aSnd').onchange = e => { S.settings.soundName = e.target.value; S.settings.sound = e.target.value !== 'none'; save(); playSound(e.target.value); };
   $('#aSndTest').onclick = () => playSound($('#aSnd').value);
   $('#aSndStop').onclick = stopSound;
+  $('#aPush').onchange = e => { const v = e.target.value.trim().replace(/\/+$/, ''); S.settings.pushUrl = v && v !== PUSH_URL_DEFAULT ? v : ''; save(); toast('Guardado'); };
   $('#aAi').onchange = e => { const v = e.target.value.trim(); S.settings.aiUrl = v && v !== DEFAULT_AI ? v : ''; save(); toast('Guardado'); };
   $('#aIcs').onclick = exportICS;
   $('#aExp').onclick = async () => { let f = {}; try { f = await files.all(); } catch (e) { } saveFile(`pastillero_respaldo_${ymd(new Date())}.json`, JSON.stringify({ ...S, files: f }), 'application/json'); };
@@ -1051,6 +1072,7 @@ function playSound(name, times = 1) {
 }
 function beep() { if (S.settings.sound === false) return; playSound(null, (S.settings.soundName || 'personal') === 'alarma' || !S.settings.soundName || S.settings.soundName === 'personal' ? 1 : 2); }
 async function askNotifications() {
+  return enablePush();
   unlockAudio();
   if (!('Notification' in window)) {
     return toast(isIOS() && !isStandalone() ? 'Primero instala la app en la pantalla de inicio' : 'Este navegador no permite avisos');
@@ -1081,7 +1103,8 @@ function tick() {
       if (late < 0 || late > 3 * 3600000) continue;
       const n = S.notified[d.key] || 0;
       if (n === 0) { notify(`💊 ${m.name}${who}`, `${qty(m.perDose, m.unit)}${m.dose ? ' de ' + m.dose : ''} · ${d.t}${m.notes ? ' · ' + m.notes : ''}`, d.key, { key: d.key }); S.notified[d.key] = 1; changed = true; }
-      else if (n === 1 && late >= 15 * 60000) { notify(`⏰ Recordatorio: ${m.name}${who}`, `Aún no registras la toma de las ${d.t}`, d.key, { key: d.key }); S.notified[d.key] = 2; changed = true; }
+      else { const k = Math.floor(late / 60000 / insistEvery()); // n-ésima repetición que corresponde
+        if (k >= n && k * insistEvery() <= insistFor()) { notify(`⏰ ${m.name}${who}: ¡aún no registrado!`, `Toma de las ${d.t} · hace ${k * insistEvery()} min`, d.key, { key: d.key }); S.notified[d.key] = k + 1; changed = true; } }
     }
     const st = stockStatus(m);
     if ((st.level === 'warn' || st.level === 'bad') && S.notified['stock|' + m.id] !== ymd(today)) {
@@ -1495,6 +1518,105 @@ function icsAppts(L, stamp, fmt) {
   }
 }
 
+// ---------- AVISOS CON LA APP CERRADA (notificaciones push) ----------
+// El servidor solo recibe HORAS; los textos (nombres de medicamentos, citas) quedan en el teléfono.
+const PUSH_URL_DEFAULT = 'https://pastillero-push.msothersm.workers.dev';
+const pushUrl = () => (S.settings.pushUrl || PUSH_URL_DEFAULT).trim().replace(/\/+$/, '');
+const pushOn = () => !!(S.push && S.push.on);
+const pq = {
+  open() { return new Promise((res, rej) => { const r = indexedDB.open('pastillero_push', 1); r.onupgradeneeded = () => r.result.createObjectStore('kv'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); },
+  async set(k, v) { const db = await this.open(); return new Promise((res, rej) => { const t = db.transaction('kv', 'readwrite'); t.objectStore('kv').put(v, k); t.oncomplete = () => { db.close(); res(); }; t.onerror = () => rej(t.error); }); }
+};
+const b64uToBytes = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((s.length + 3) % 4)), c => c.charCodeAt(0));
+function upcomingItems() {
+  const now = Date.now(), end = now + 7 * 86400000, lm = logMap(), out = [];
+  const multi = S.profiles.length > 1, who = pid => multi ? ` (${(S.profiles.find(p => p.id === pid) || {}).name})` : '';
+  const today = startOfDay(new Date());
+  for (const m of S.meds) {
+    if (!m.active) continue;
+    for (let i = 0; i < 8; i++) for (const d of dosesForDay(m, addDays(today, i))) {
+      if (lm.has(d.key)) continue;
+      const t = d.time.getTime(), w = who(m.profileId);
+      if (t > now && t <= end) out.push({ at: t, title: `💊 ${m.name}${w}`, body: `${qty(m.perDose, m.unit)}${m.dose ? ' de ' + m.dose : ''} · ${d.t}${m.notes ? ' · ' + m.notes : ''}`, tag: d.key, key: d.key });
+      for (let k = insistEvery(); k <= insistFor(); k += insistEvery()) {
+        const t2 = t + k * 60000;
+        if (t2 > now && t2 <= end) out.push({ at: t2, title: `⏰ ${m.name}${w}: ¡aún no registrado!`, body: `Toma de las ${d.t} · ${qty(m.perDose, m.unit)} · hace ${k} min`, tag: d.key, key: d.key });
+      }
+    }
+    const st = stockStatus(m); let sa = null;
+    if (st.level === 'warn' || st.level === 'bad') { sa = atTime(today, '10:00'); if (sa.getTime() <= now || S.notified['stock|' + m.id] === ymd(today)) sa = addDays(sa, 1); }
+    else if (st.r && st.r.date) sa = atTime(startOfDay(new Date(st.r.date.getTime() - Number(m.alertDays ?? 5) * 86400000)), '10:00');
+    if (sa && sa.getTime() > now && sa.getTime() <= end)
+      out.push({ at: sa.getTime(), title: `🛒 Stock bajo: ${m.name}${who(m.profileId)}`, body: `Queda stock para pocos días. Revisa y repón en Pastillero.`, tag: 'stock-' + m.id });
+  }
+  for (const a of S.appts) {
+    if (a.status !== 'pendiente' || !a.date) continue;
+    const at = apptTime(a).getTime(), ty = ATYPES[a.type] || ATYPES.otro;
+    for (const mm of (a.reminders || [])) {
+      const f = at - mm * 60000; if (f <= now || f > end) continue;
+      const dd = dayDiff(new Date(f), parseYmd(a.date)), rel = dd === 0 ? 'Hoy' : dd === 1 ? 'Mañana' : fmtDayShort(parseYmd(a.date));
+      out.push({ at: f, title: `${ty.i} ${a.title}${who(a.profileId)}`, body: `${rel}${a.time ? ' a las ' + a.time : ''}${a.place ? ' · ' + a.place : ''}${a.prep ? ' · ' + a.prep : ''}`, tag: 'appt-' + a.id });
+    }
+  }
+  if (S.push && S.push.testAt > now) out.push({ at: S.push.testAt, title: '💊 Prueba de Pastillero', body: 'Si ves esto con la app cerrada, los avisos funcionan ✓', tag: 'test' });
+  return out.sort((a, b) => a.at - b.at).slice(0, 900);
+}
+let pushTimer = null;
+function schedulePushSync() { clearTimeout(pushTimer); pushTimer = setTimeout(() => pushSync(), 1500); }
+async function getSub(create) {
+  if (!('serviceWorker' in navigator) || !('PushManager' in window)) return null;
+  const reg = await navigator.serviceWorker.ready;
+  let sub = await reg.pushManager.getSubscription();
+  if (!sub && create) {
+    const r = await fetch(pushUrl() + '/vapid'); if (!r.ok) throw new Error('el servicio de avisos no responde (' + r.status + ')');
+    const { publicKey } = await r.json();
+    sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64uToBytes(publicKey) });
+  }
+  return sub;
+}
+function saveQuiet() { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) { } }
+async function pushSync() {
+  const items = upcomingItems();
+  try { await pq.set('items', items); } catch (e) { }
+  if (!pushOn()) return;
+  try {
+    const sub = await getSub(false);
+    if (!sub) { S.push.on = false; S.push.err = 'Se perdió el permiso de avisos; vuelve a activarlos.'; saveQuiet(); return; }
+    const r = await fetch(pushUrl() + '/sync', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: S.push.id, sub: sub.toJSON(), times: [...new Set(items.map(i => Math.floor(i.at / 60000) * 60000))] }) });
+    if (!r.ok) throw new Error('Error ' + r.status);
+    S.push.last = Date.now(); S.push.err = '';
+  } catch (e) { S.push.err = 'Sin conexión con el servicio de avisos (' + (e.message || e) + ')'; }
+  saveQuiet();
+}
+async function enablePush() {
+  unlockAudio();
+  if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
+    toast(isIOS() && !isStandalone() ? 'Primero instala la app en la pantalla de inicio' : 'Este navegador no permite avisos con la app cerrada'); return;
+  }
+  if (Notification.permission !== 'granted') {
+    const p = await Notification.requestPermission();
+    if (p !== 'granted') { toast('No se activaron los avisos'); render(); return; }
+  }
+  try {
+    if (!await getSub(true)) throw new Error('no se pudo registrar el teléfono');
+    S.push = { ...(S.push || {}), id: (S.push && S.push.id) || (uid() + uid()).replace(/[^a-z0-9]/gi, ''), on: true };
+    saveQuiet(); await pushSync();
+    toast(S.push.err ? S.push.err : 'Avisos activados ✓');
+  } catch (e) { toast('No se pudo activar: ' + (e.message || e)); }
+  render();
+}
+async function testPush() {
+  // aviso de prueba a las 2 minutos (en un minuto exacto), para alcanzar a cerrar la app
+  S.push.testAt = Math.floor(Date.now() / 60000) * 60000 + 2 * 60000; saveQuiet();
+  await pushSync();
+  if (S.push.err) return toast(S.push.err);
+  openSheet('Prueba de avisos', `<p style="margin-top:0">Listo. A las <b>${hm(new Date(S.push.testAt))}</b> llegará un aviso de prueba.</p>
+    <p><b>Cierra la app ahora</b> (deslízala fuera de las apps recientes) y bloquea el teléfono. Si el aviso aparece, todo funciona.</p>
+    <p class="small muted">Puede tardar hasta un minuto más. Si no llega, revisa que el ahorro de batería no esté limitando a la app.</p>
+    <button class="btn pri block" id="tOk">Entendido</button>`, s => s.querySelector('#tOk').onclick = closeSheet);
+}
+
 // ---------- instalación ----------
 let deferredInstall = null;
 window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); deferredInstall = e; if (view === 'hoy' || view === 'ajustes') render(); });
@@ -1533,7 +1655,8 @@ if (qp.get('take') || qp.get('open')) { handleAction(qp.get('take') ? 'take' : '
 
 tick();
 setInterval(() => { tick(); if (view === 'hoy' && !sheet.open) renderHoy(); }, 30000);
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { load(); logIdx = null; tick(); if (!sheet.open) render(); } });
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { load(); logIdx = null; tick(); if (!sheet.open) render(); schedulePushSync(); } });
+schedulePushSync();
 </script>
 </body>
 </html>

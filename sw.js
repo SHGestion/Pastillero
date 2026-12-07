@@ -1,5 +1,5 @@
 /* Pastillero — service worker: funciona sin conexión y maneja los toques en los avisos */
-const CACHE = 'pastillero-v9';
+const CACHE = 'pastillero-v11';
 const ASSETS = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png', './apple-touch-icon.png', './icon-maskable-512.png', './recordatorio.mp3'];
 
 self.addEventListener('install', e => {
@@ -33,5 +33,46 @@ self.addEventListener('notificationclick', e => {
       return;
     }
     await self.clients.openWindow('./' + (key ? `?${type}=${encodeURIComponent(key)}` : ''));
+  })());
+});
+
+// ---------- Avisos push (llegan aunque la app esté cerrada) ----------
+// El servidor solo "despierta" al teléfono; el texto se arma con los datos guardados aquí por la app.
+function kv(mode, fn) {
+  return new Promise(res => {
+    const r = indexedDB.open('pastillero_push', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('kv');
+    r.onerror = () => res(null);
+    r.onsuccess = () => {
+      const db = r.result, t = db.transaction('kv', mode), q = fn(t.objectStore('kv'));
+      t.oncomplete = () => { db.close(); res(q && q.result); }; t.onerror = () => { db.close(); res(null); };
+    };
+  });
+}
+self.addEventListener('push', e => {
+  e.waitUntil((async () => {
+    const now = Date.now();
+    const items = (await kv('readonly', s => s.get('items'))) || [];
+    const shown = (await kv('readonly', s => s.get('shown'))) || {};
+    const due = items.filter(i => i.at <= now + 90000 && i.at >= now - 20 * 60000 && !shown[i.tag + '|' + i.at]);
+    const byTag = {}; for (const i of due) if (!byTag[i.tag] || byTag[i.tag].at < i.at) byTag[i.tag] = i;
+    let list = Object.values(byTag), renotify = true;
+    if (!list.length) { // aviso repetido: se vuelve a mostrar el mismo, sin duplicar
+      list = items.filter(i => Math.abs(i.at - now) < 3 * 60000).slice(-1); renotify = false;
+    }
+    if (!list.length) {
+      await self.registration.showNotification('Pastillero', { body: 'Tienes un recordatorio. Toca para verlo.', tag: 'pastillero', icon: 'icon-192.png', badge: 'icon-192.png' });
+      return;
+    }
+    for (const i of list) {
+      shown[i.tag + '|' + i.at] = now;
+      await self.registration.showNotification(i.title, {
+        body: i.body, tag: i.tag, renotify, requireInteraction: !!i.key, data: { key: i.key || null },
+        icon: 'icon-192.png', badge: 'icon-192.png', vibrate: [300, 120, 300, 120, 300],
+        actions: i.key ? [{ action: 'take', title: '✓ Listo, registrar' }] : []
+      });
+    }
+    for (const k of Object.keys(shown)) if (now - shown[k] > 2 * 86400000) delete shown[k];
+    await kv('readwrite', s => s.put(shown, 'shown'));
   })());
 });
