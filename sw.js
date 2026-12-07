@@ -1,5 +1,5 @@
 /* Pastillero — service worker: funciona sin conexión y maneja los toques en los avisos */
-const CACHE = 'pastillero-v12';
+const CACHE = 'pastillero-v13';
 const ASSETS = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png', './apple-touch-icon.png', './icon-maskable-512.png', './recordatorio.mp3'];
 
 self.addEventListener('install', e => {
@@ -54,11 +54,11 @@ self.addEventListener('push', e => {
     const now = Date.now();
     const items = (await kv('readonly', s => s.get('items'))) || [];
     const shown = (await kv('readonly', s => s.get('shown'))) || {};
-    const due = items.filter(i => i.at <= now + 90000 && i.at >= now - 20 * 60000 && !shown[i.tag + '|' + i.at]);
+    const due = items.filter(i => i.at <= now + 30000 && i.at >= now - 20 * 60000 && !shown[i.tag + '|' + i.at]);
     const byTag = {}; for (const i of due) if (!byTag[i.tag] || byTag[i.tag].at < i.at) byTag[i.tag] = i;
     let list = Object.values(byTag), renotify = true;
     if (!list.length) { // aviso repetido: se vuelve a mostrar el mismo, sin duplicar
-      list = items.filter(i => Math.abs(i.at - now) < 3 * 60000).slice(-1); renotify = false;
+      list = items.filter(i => i.at <= now + 30000 && i.at > now - 3 * 60000).slice(-1); renotify = false;
     }
     if (!list.length) {
       await self.registration.showNotification('Pastillero', { body: 'Tienes un recordatorio. Toca para verlo.', tag: 'pastillero', icon: 'icon-192.png', badge: 'icon-192.png' });
