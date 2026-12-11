@@ -290,7 +290,7 @@ function defaultState() {
 function load() {
   try { const r = localStorage.getItem(KEY); S = r ? JSON.parse(r) : defaultState(); }
   catch (e) { S = defaultState(); }
-  S.profiles ||= []; S.meds ||= []; S.logs ||= []; S.settings ||= { sound: true }; S.notified ||= {}; S.appts ||= [];
+  S.profiles ||= []; S.meds ||= []; S.logs ||= []; S.settings ||= { sound: true }; S.notified ||= {}; S.appts ||= []; S.recetas ||= [];
   if (!S.profiles.length) S.profiles.push({ id: uid(), name: 'Yo' });
   if (!S.profiles.find(p => p.id === S.active)) S.active = S.profiles[0].id;
   // limpiar marcas de notificación antiguas (> 3 días)
@@ -499,7 +499,7 @@ function renderHoy() {
     h += `<div class="card empty" style="margin-top:12px">${pillSvg()}<div class="t">Aún no hay medicamentos</div>
       <p class="muted" style="margin:0 0 16px">Agrega cada medicamento con su horario y stock. La app te avisará cuándo tomarlo y cuándo comprar más.</p>
       <button class="btn pri" id="addFirst">Agregar medicamento</button></div>`;
-    $('#view').innerHTML = h + hoyCitasHtml() + installHint(); bindHoy(); return;
+    $('#view').innerHTML = h + hoyRecetasHtml() + hoyCitasHtml() + installHint(); bindHoy(); return;
   }
 
   if (isToday) {
@@ -545,7 +545,7 @@ function renderHoy() {
     }
     h += `</div>`;
   }
-  $('#view').innerHTML = h + (isToday ? hoyCitasHtml() + installHint() : '');
+  $('#view').innerHTML = h + (isToday ? hoyRecetasHtml() + hoyCitasHtml() + installHint() : '');
   bindHoy();
 }
 function bindHoy() {
@@ -556,6 +556,7 @@ function bindHoy() {
   $('#askNotif') && ($('#askNotif').onclick = askNotifications);
   $('#instBtn') && ($('#instBtn').onclick = doInstall);
   document.querySelectorAll('[data-appt]').forEach(r => r.onclick = () => apptSheet(r.dataset.appt));
+  document.querySelectorAll('#view [data-rec]').forEach(r => r.onclick = () => { medsTab = 'rec'; setView('meds'); recetaSheet(r.dataset.rec); });
   document.querySelectorAll('[data-goporag]').forEach(r => r.onclick = () => { citasTab = 'porag'; setView('citas'); });
   document.querySelectorAll('[data-refill]').forEach(b => b.onclick = e => { e.stopPropagation(); refillSheet(b.dataset.refill); });
   document.querySelectorAll('[data-take]').forEach(b => b.onclick = e => {
@@ -608,8 +609,9 @@ function doseSheet(key) {
 
 // ---------- Vista: MEDICAMENTOS ----------
 function renderMeds() {
+  if (medsTab === 'rec') return renderRecetas();
   const meds = myMeds().slice().sort((a, b) => (b.active - a.active) || a.name.localeCompare(b.name));
-  let h = `<h2>Medicamentos de ${esc(profile().name)}</h2>`;
+  let h = medsSeg() + `<h2>Medicamentos de ${esc(profile().name)}</h2>`;
   if (!meds.length) h += `<div class="card empty">${pillSvg()}<div class="t">Sin medicamentos</div><p class="muted" style="margin:0 0 16px">Toca “Agregar” para registrar el primero.</p><button class="btn pri" id="addFirst">Agregar medicamento</button></div>`;
   for (const m of meds) {
     const st = stockStatus(m);
@@ -621,6 +623,7 @@ function renderMeds() {
         <div class="sch">${m.active ? esc(qty(m.perDose, m.unit)) + ' · ' + esc(scheduleText(m)) : 'Pausado'}</div></div></div>
       ${m.notes ? `<div class="small muted" style="margin-top:6px">${esc(m.notes)}</div>` : ''}
       ${m.endDate ? `<div class="small muted" style="margin-top:4px">Tratamiento hasta ${esc(fmtDayShort(parseYmd(m.endDate)))}</div>` : ''}
+      ${m.recetaId && recetaById(m.recetaId) ? (() => { const rr = recetaById(m.recetaId), rs = recetaStatus(rr); return `<div class="small" data-rec="${rr.id}" style="margin-top:4px;cursor:pointer;${rs.level === 'bad' ? 'color:var(--bad)' : rs.level === 'warn' ? 'color:var(--warn)' : 'color:var(--muted)'}">📄 Receta: ${esc(rs.text)} ›</div>`; })() : ''}
       ${m.active ? `<div class="bar ${st.level}"><i style="width:${pct}%"></i></div>` : ''}
       <div class="stockline"><b>Stock: ${esc(qty(m.stock, m.unit))}</b><span class="${st.level === 'bad' ? '' : 'muted'}" style="${st.level === 'bad' ? 'color:var(--bad)' : st.level === 'warn' ? 'color:var(--warn)' : ''}">${esc(st.text)}</span></div>
       <div class="acts">
@@ -629,7 +632,8 @@ function renderMeds() {
         <button class="btn sm ghost" data-edit="${m.id}">Editar</button>
       </div></div>`;
   }
-  $('#view').innerHTML = h;
+  $('#view').innerHTML = h; bindMedsSeg();
+  document.querySelectorAll('[data-rec]').forEach(el => el.onclick = () => recetaSheet(el.dataset.rec));
   $('#addFirst') && ($('#addFirst').onclick = () => medForm());
   document.querySelectorAll('[data-refill]').forEach(b => b.onclick = () => refillSheet(b.dataset.refill));
   document.querySelectorAll('[data-edit]').forEach(b => b.onclick = () => medForm(b.dataset.edit));
@@ -664,13 +668,13 @@ function refillSheet(id) {
 }
 function resetStockNotice(m) { delete S.notified['stock|' + m.id]; }
 
-function medForm(id) {
+function medForm(id, preset) {
   const ed = id ? medById(id) : null;
-  const m = ed ? JSON.parse(JSON.stringify(ed)) : {
+  const m = ed ? JSON.parse(JSON.stringify(ed)) : { ...{
     name: '', dose: '', unit: 'comprimido', perDose: 1, stock: '', color: COLORS[myMeds().length % COLORS.length],
     schedule: { type: 'daily', times: ['08:00'], everyHours: 8, startTime: '08:00', weekdays: [1, 3, 5], everyDays: 2 },
     startDate: ymd(new Date()), endDate: '', notes: '', active: true, alertDays: 5
-  };
+  }, ...(preset || {}) };
   const s0 = m.schedule; s0.times ||= ['08:00']; s0.everyHours ||= 8; s0.startTime ||= '08:00'; s0.weekdays ||= [1, 3, 5]; s0.everyDays ||= 2;
   const body = `
     <div class="field"><label class="l">Nombre del medicamento *</label><input class="in" id="fName" value="${esc(m.name)}" placeholder="Ej: Losartán" autocomplete="off"></div>
@@ -752,7 +756,7 @@ function medForm(id) {
       const data = { name: nm, dose: g('#fDose').value.trim(), unit: g('#fUnit').value, perDose: per, stock,
         color: m.color, schedule: sch, startDate: start, endDate: end, notes: g('#fNotes').value.trim(),
         active: g('#fActive').checked, alertDays: Math.max(1, parseInt(g('#fAlert').value) || 5) };
-      if (ed) Object.assign(ed, data); else S.meds.push({ id: uid(), profileId: S.active, created: new Date().toISOString(), ...data });
+      if (ed) Object.assign(ed, data); else S.meds.push({ id: uid(), profileId: S.active, created: new Date().toISOString(), ...(m.recetaId ? { recetaId: m.recetaId, recetaItem: m.recetaItem } : {}), ...data });
       if (ed) resetStockNotice(ed);
       save(); closeSheet(); toast(ed ? 'Cambios guardados' : 'Medicamento agregado'); render();
       if (S.calExported) setTimeout(() => toast('Recuerda volver a exportar al calendario'), 2800);
@@ -908,7 +912,7 @@ function renderAjustes() {
     if (!await confirmBox('Eliminar persona', `¿Eliminar a <b>${esc(p.name)}</b> con todos sus medicamentos, citas e historial?`, 'Eliminar', true)) return;
     const ids = new Set(S.meds.filter(m => m.profileId === p.id).map(m => m.id));
     S.meds = S.meds.filter(m => !ids.has(m.id)); S.logs = S.logs.filter(l => !ids.has(l.medId));
-    S.appts = S.appts.filter(a => a.profileId !== p.id);
+    S.appts = S.appts.filter(a => a.profileId !== p.id); S.recetas = S.recetas.filter(r => r.profileId !== p.id);
     S.profiles = S.profiles.filter(x => x.id !== p.id); if (S.active === p.id) S.active = S.profiles[0].id;
     save(); render();
   });
@@ -1015,6 +1019,11 @@ function buildICS(meds) {
     }
   }
   icsAppts(L, stamp, fmt);
+  for (const it of recetaReminders(Date.now(), Date.now() + 400 * 86400000).filter(x => myRecetas().some(r => x.tag.startsWith('rec-' + r.id)))) {
+    const st = new Date(it.at);
+    L.push('BEGIN:VEVENT', `UID:${it.tag}@pastillero`, `DTSTAMP:${stamp}`, `DTSTART:${fmt(st)}`, `DTEND:${fmt(new Date(it.at + 15 * 60000))}`, `SUMMARY:${icsEsc(it.title)}`, `DESCRIPTION:${icsEsc(it.body)}`,
+      'BEGIN:VALARM', 'ACTION:DISPLAY', `DESCRIPTION:${icsEsc(it.title)}`, 'TRIGGER:PT0S', 'END:VALARM', 'END:VEVENT');
+  }
   L.push('END:VCALENDAR');
   return L.filter(Boolean).map(icsFold).join('\r\n') + '\r\n';
 }
@@ -1113,6 +1122,7 @@ function tick() {
     }
   }
   if (tickAppts(now, today)) changed = true;
+  if (tickRecetas(now)) changed = true;
   if (changed) save();
 }
 
@@ -1152,7 +1162,7 @@ const files = {
   del(id) { return this.tx('readwrite', s => s.delete(id)); },
   async all() { const keys = await this.tx('readonly', s => s.getAllKeys()) || []; const out = {}; for (const k of keys) out[k] = await this.get(k); return out; }
 };
-async function releaseFile(fid) { if (!S.appts.some(a => (a.attachments || []).some(x => x.id === fid))) try { await files.del(fid); } catch (e) { } }
+async function releaseFile(fid) { if (![...S.appts, ...S.recetas].some(a => (a.attachments || []).some(x => x.id === fid))) try { await files.del(fid); } catch (e) { } }
 function readAsDataURL(file) { return new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = () => rej(r.error); r.readAsDataURL(file); }); }
 async function prepFile(file) {
   if (file.type === 'application/pdf') {
@@ -1179,13 +1189,13 @@ Reglas:
 - Si falta el año, usa la próxima ocurrencia a partir de hoy.
 - No inventes datos: lo que no se lea con seguridad va como null.
 - Corrige la ortografía evidente de exámenes y especialidades.`;
-async function aiRead(f) {
+async function aiRead(f, promptTpl) {
   const url = (S.settings.aiUrl || DEFAULT_AI).trim();
   const b64 = f.data.split(',')[1];
   const item = f.mime === 'application/pdf'
     ? { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: b64 } }
     : { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: b64 } };
-  const prompt = AI_PROMPT.replace('{HOY}', `${ymd(new Date())} (${fmtDayLong(new Date())})`);
+  const prompt = (promptTpl || AI_PROMPT).replace('{HOY}', `${ymd(new Date())} (${fmtDayLong(new Date())})`);
   let r;
   try {
     r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -1518,6 +1528,262 @@ function icsAppts(L, stamp, fmt) {
   }
 }
 
+// ---------- RECETAS ----------
+let medsTab = 'meds', showArch = false;
+const myRecetas = () => S.recetas.filter(r => r.profileId === S.active);
+const recetaById = id => S.recetas.find(r => r.id === id);
+function recetaStatus(r) {
+  if (r.archived) return { level: 'arch', text: 'Archivada' };
+  if (!r.validUntil) return { level: 'ok', text: 'Sin fecha de vencimiento indicada' };
+  const d = dayDiff(new Date(), parseYmd(r.validUntil));
+  if (d < 0) return { level: 'bad', text: `Vencida hace ${-d} ${d === -1 ? 'día' : 'días'}`, d };
+  if (d === 0) return { level: 'bad', text: 'Vence hoy', d };
+  if (d <= Number(r.renewDays ?? 7)) return { level: 'warn', text: `Vence en ${d} ${d === 1 ? 'día' : 'días'}: pide la renovación`, d };
+  return { level: 'ok', text: `Vigente hasta ${fmtDayShort(parseYmd(r.validUntil))}`, d };
+}
+const itemEnd = (r, it) => it.chronic ? '' : it.until ? it.until : (it.days && r.date) ? ymd(addDays(parseYmd(r.date), Number(it.days) - 1)) : '';
+const normName = t => String(t || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim().split(/\s+/)[0] || '';
+const recetaTitle = r => (r.items || []).map(i => i.name).filter(Boolean).join(', ') || 'Receta';
+// avisos de recetas entre dos instantes (para avisos en la app, push y calendario)
+function recetaReminders(from, to) {
+  const out = [], multi = S.profiles.length > 1;
+  for (const r of S.recetas) {
+    if (r.archived) continue;
+    const who = multi ? ` (${(S.profiles.find(p => p.id === r.profileId) || {}).name})` : '';
+    if (r.validUntil) {
+      const vu = parseYmd(r.validUntil), rd = Number(r.renewDays ?? 7);
+      const a = atTime(addDays(vu, -rd), '10:00'), b = atTime(vu, '10:00');
+      if (rd > 0 && +a >= from && +a <= to) out.push({ at: +a, title: `📄 Receta por vencer${who}`, body: `${recetaTitle(r)}: vence el ${fmtDayShort(vu)}. Pide la renovación${r.doctor ? ' a ' + r.doctor : ''}.`, tag: 'rec-' + r.id + '-a' });
+      if (+b >= from && +b <= to) out.push({ at: +b, title: `📄 Hoy vence tu receta${who}`, body: `${recetaTitle(r)}${r.doctor ? ' · ' + r.doctor : ''}`, tag: 'rec-' + r.id + '-b' });
+    }
+    (r.items || []).forEach((it, i) => {
+      const e = itemEnd(r, it); if (!e) return;
+      const t = atTime(parseYmd(e), '09:00');
+      if (+t >= from && +t <= to) out.push({ at: +t, title: `💊 Último día de tratamiento${who}`, body: `Hoy termina ${it.name}${it.dose ? ' ' + it.dose : ''} según la receta.`, tag: 'rec-' + r.id + '-i' + i });
+    });
+  }
+  return out;
+}
+function tickRecetas(now) {
+  let changed = false;
+  for (const it of recetaReminders(now - 6 * 3600000, now)) {
+    const k = 'rec|' + it.tag; if (S.notified[k]) continue;
+    S.notified[k] = ymd(new Date()); changed = true; notify(it.title, it.body, it.tag);
+  }
+  return changed;
+}
+function medsSeg() {
+  const nr = myRecetas().filter(r => !r.archived).length;
+  return `<div class="seg3" style="grid-template-columns:1fr 1fr;margin-top:14px"><button data-mt="meds" class="${medsTab === 'meds' ? 'on' : ''}">Medicamentos (${myMeds().filter(m => m.active).length})</button><button data-mt="rec" class="${medsTab === 'rec' ? 'on' : ''}">Recetas (${nr})</button></div>`;
+}
+function bindMedsSeg() { document.querySelectorAll('[data-mt]').forEach(b => b.onclick = () => { medsTab = b.dataset.mt; render(); }); }
+function renderRecetas() {
+  const all = myRecetas().slice().sort((a, b) => (a.archived - b.archived) || (a.validUntil || '9999').localeCompare(b.validUntil || '9999'));
+  const act = all.filter(r => !r.archived), arch = all.filter(r => r.archived);
+  let h = medsSeg() + `<h2>Recetas de ${esc(profile().name)}</h2>
+    <div class="grid2"><button class="btn pri" id="rScan">📷 Fotografiar receta</button><button class="btn ghost" id="rManual">✍️ Ingresar a mano</button></div>`;
+  const card = r => {
+    const st = recetaStatus(r), n = (r.attachments || []).length;
+    const tag = st.level === 'bad' ? 'late' : st.level === 'warn' ? 'now' : st.level === 'arch' ? 'skip' : 'ok';
+    return `<div class="appt" data-rec="${r.id}"><div class="cal" style="font-size:28px;display:grid;place-items:center;min-height:62px">📄</div>
+      <div class="grow"><div class="small muted">${r.date ? 'Emitida ' + esc(fmtDayShort(parseYmd(r.date))) : 'Sin fecha de emisión'}${r.doctor ? ' · ' + esc(r.doctor) : ''}</div>
+      <div class="nm">${esc(recetaTitle(r))}</div>
+      <div style="margin-top:6px"><span class="tag ${tag}">${esc(st.text)}</span>${n ? ` <span class="small muted">📎 ${n}</span>` : ''}</div></div></div>`;
+  };
+  if (!act.length) h += `<div class="card pad muted" style="margin-top:12px">Aún no tienes recetas guardadas. Fotografía la receta y la app te avisará antes de que venza y cuando termine cada tratamiento.</div>`;
+  else h += `<div class="card" style="margin-top:12px">${act.map(card).join('')}</div>`;
+  if (arch.length) {
+    h += `<button class="btn ghost block" id="rArch" style="margin-top:14px">${showArch ? 'Ocultar' : 'Ver'} archivadas (${arch.length})</button>`;
+    if (showArch) h += `<div class="card" style="margin-top:10px">${arch.map(card).join('')}</div>`;
+  }
+  $('#view').innerHTML = h; bindMedsSeg();
+  $('#rScan').onclick = scanReceta; $('#rManual').onclick = () => recetaForm();
+  $('#rArch') && ($('#rArch').onclick = () => { showArch = !showArch; renderRecetas(); });
+  document.querySelectorAll('[data-rec]').forEach(el => el.onclick = () => recetaSheet(el.dataset.rec));
+}
+
+const AI_RECETA = `Lee esta receta médica chilena (impresa, manuscrita o electrónica). Hoy es {HOY}. En Chile las fechas se escriben día/mes/año.
+Responde SOLO con JSON válido, sin texto adicional:
+{"medico":"nombre y especialidad del médico o null","fecha":"AAAA-MM-DD (fecha de emisión) o null","vigencia_hasta":"AAAA-MM-DD solo si la receta indica hasta cuándo es válida, o null","paciente":"o null",
+"medicamentos":[{"nombre":"nombre del medicamento","dosis":"concentración, ej: 50 mg, o null","forma":"comprimido|cápsula|gota|ml|sobre|inhalación|aplicación|ampolla|parche|unidad|UI","cantidad_por_toma":número o null,"cada_horas":número o null,"veces_al_dia":número o null,"duracion_dias":número o null,"cronico":true o false,"indicacion":"posología como está escrita, ej: 1 comprimido cada 8 horas por 7 días"}],
+"notas":"otras indicaciones útiles o null","confianza":"alta|media|baja"}
+Reglas:
+- No inventes: lo que no se lea con seguridad va como null.
+- "uso permanente", "crónico", "indefinido", "hasta nuevo aviso" → cronico true y duracion_dias null.
+- "por 1 mes" → 30; "por 3 meses" → 90; "por 2 semanas" → 14.
+- No calcules la vigencia si la receta no la escribe.`;
+function normRec(res) {
+  const okD = s => /^\d{4}-\d{2}-\d{2}$/.test(s || '') ? s : '';
+  const num = v => (v === null || v === undefined || v === '' || isNaN(Number(v))) ? null : Number(v);
+  return { doctor: res.medico || '', date: okD(res.fecha), validUntil: okD(res.vigencia_hasta), notes: res.notas || '', renewDays: 7,
+    items: (res.medicamentos || []).map(m => ({ name: m.nombre || '', dose: m.dosis || '', unit: UNITS[m.forma] ? m.forma : 'comprimido',
+      perDose: num(m.cantidad_por_toma), freqHours: num(m.cada_horas), timesPerDay: num(m.veces_al_dia), days: num(m.duracion_dias), chronic: !!m.cronico, indic: m.indicacion || '' })) };
+}
+function scanReceta() {
+  openSheet('Fotografiar receta', `
+    <p style="margin-top:0">Toma una foto de la receta completa (o sube el PDF de la receta electrónica). La app lee el médico, la fecha, los medicamentos, la dosis y la duración, y te los muestra para revisar.</p>
+    <button class="btn pri block" id="sPick" style="min-height:56px">📷 Tomar foto o elegir imagen / PDF</button>
+    <input type="file" id="sFile" accept="image/*,application/pdf" hidden>
+    <button class="btn ghost block" id="sManual" style="margin-top:16px">Prefiero ingresarla a mano</button>`, s => {
+    s.querySelector('#sPick').onclick = () => s.querySelector('#sFile').click();
+    s.querySelector('#sManual').onclick = () => recetaForm();
+    s.querySelector('#sFile').onchange = async e => {
+      const file = e.target.files[0]; if (!file) return;
+      let f; try { f = await prepFile(file); } catch (err) { return toast(err.message); }
+      openSheet('Leyendo receta…', `${f.mime.startsWith('image') ? `<img src="${f.data}" style="width:100%;max-height:240px;object-fit:contain;border-radius:12px;background:var(--bg)">` : '<div style="font-size:48px;text-align:center">📄</div>'}
+        <div class="spin"></div><p style="text-align:center" class="muted">Leyendo la receta con IA…</p>`);
+      try { const res = await aiRead(f, AI_RECETA); recetaForm(null, normRec(res), f, res); }
+      catch (err) {
+        openSheet('No se pudo leer', `<p style="margin-top:0">${esc(err.message)}.</p><p>Puedes ingresarla a mano; la foto quedará guardada igual.</p>
+          <button class="btn pri block" id="eMan">Ingresar a mano</button>`, s2 => s2.querySelector('#eMan').onclick = () => recetaForm(null, {}, f));
+      }
+    };
+  });
+}
+function recItemHtml(it, i) {
+  return `<div class="rev" data-item="${i}"><div class="row" style="margin-bottom:8px"><b class="grow">Medicamento ${i + 1}</b><button type="button" class="btn sm ghost" data-rmi="${i}">Quitar</button></div>
+    <div class="grid2"><div class="field"><label class="l">Nombre</label><input class="in" data-k="name" value="${esc(it.name || '')}"></div>
+    <div class="field"><label class="l">Dosis</label><input class="in" data-k="dose" value="${esc(it.dose || '')}" placeholder="Ej: 50 mg"></div></div>
+    <div class="field"><label class="l">Indicación</label><input class="in" data-k="indic" value="${esc(it.indic || '')}" placeholder="Ej: 1 comprimido cada 8 horas"></div>
+    <div class="grid2"><div class="field"><label class="l">Duración (días)</label><input class="in" type="number" inputmode="numeric" min="1" data-k="days" value="${it.days ?? ''}" ${it.chronic ? 'disabled' : ''}></div>
+    <label class="field switch" style="align-self:end"><span>Uso crónico</span><input type="checkbox" data-k="chronic" ${it.chronic ? 'checked' : ''}></label></div></div>`;
+}
+function recetaForm(id, preset, pendingFile, aiRes) {
+  const ed = id ? recetaById(id) : null;
+  const r = ed ? JSON.parse(JSON.stringify(ed)) : { doctor: '', date: '', validUntil: '', renewDays: 7, notes: '', items: [], ...(preset || {}) };
+  if (!r.items.length) r.items.push({ name: '', dose: '', indic: '', days: null, chronic: false });
+  const read = s => {
+    r.doctor = s.querySelector('#rDoc').value.trim(); r.date = s.querySelector('#rDate').value; r.validUntil = s.querySelector('#rVal').value;
+    r.renewDays = Math.max(0, parseInt(s.querySelector('#rRen').value) || 0); r.notes = s.querySelector('#rNotes').value.trim();
+    s.querySelectorAll('[data-item]').forEach(box => {
+      const it = r.items[+box.dataset.item]; if (!it) return;
+      box.querySelectorAll('[data-k]').forEach(inp => { const k = inp.dataset.k; it[k] = k === 'chronic' ? inp.checked : k === 'days' ? (parseInt(inp.value) || null) : inp.value.trim(); });
+      if (it.chronic) it.days = null;
+    });
+  };
+  const draw = () => openSheet(ed ? 'Editar receta' : 'Revisar receta', `
+    ${pendingFile && pendingFile.mime.startsWith('image') ? `<img src="${pendingFile.data}" style="width:100%;max-height:200px;object-fit:contain;border-radius:12px;background:var(--bg);margin-bottom:12px">` : ''}
+    ${aiRes ? `<div class="alert ${aiRes.confianza === 'baja' ? 'warn' : 'info'}" style="margin:0 0 14px"><div>Revisa los datos antes de guardar${aiRes.confianza === 'baja' ? ': <b>la lectura fue difícil</b>, compara con la foto' : ''}.${aiRes.paciente ? `<br>Paciente: <b>${esc(aiRes.paciente)}</b>` : ''}</div></div>` : ''}
+    <div class="field"><label class="l">Médico</label><input class="in" id="rDoc" value="${esc(r.doctor)}" placeholder="Ej: Dra. Soto, cardióloga"></div>
+    <div class="grid2"><div class="field"><label class="l">Fecha de emisión</label><input class="in" type="date" id="rDate" value="${esc(r.date)}"></div>
+    <div class="field"><label class="l">Vigente hasta</label><input class="in" type="date" id="rVal" value="${esc(r.validUntil)}"></div></div>
+    <div class="hint" style="margin:-10px 0 14px">Si la receta no dice hasta cuándo vale, consulta en la farmacia o con tu médico y anótalo aquí.</div>
+    <div class="field"><label class="l">Avisarme antes de que venza</label><div class="row"><input class="in" type="number" inputmode="numeric" min="0" max="60" id="rRen" value="${r.renewDays ?? 7}" style="max-width:110px"><span>días antes</span></div></div>
+    <h2>Medicamentos de la receta</h2>${r.items.map(recItemHtml).join('')}
+    <button type="button" class="btn sm ghost" id="rAddI">+ Agregar medicamento</button>
+    <div class="field" style="margin-top:16px"><label class="l">Notas</label><textarea class="in" id="rNotes" style="min-height:60px">${esc(r.notes)}</textarea></div>
+    <button class="btn pri block" id="rSave">Guardar receta</button>
+    ${ed ? '<button class="btn bad block" id="rDel" style="margin-top:12px">Eliminar receta</button>' : ''}`, s => {
+    s.querySelectorAll('[data-k="chronic"]').forEach(c => c.onchange = () => { read(s); draw(); });
+    s.querySelectorAll('[data-rmi]').forEach(b => b.onclick = () => { read(s); r.items.splice(+b.dataset.rmi, 1); draw(); });
+    s.querySelector('#rAddI').onclick = () => { read(s); r.items.push({ name: '', dose: '', indic: '', days: null, chronic: false }); draw(); };
+    s.querySelector('#rSave').onclick = async () => {
+      read(s);
+      r.items = r.items.filter(i => i.name);
+      if (!r.items.length) return toast('Agrega al menos un medicamento');
+      if (r.validUntil && r.date && r.validUntil < r.date) return toast('“Vigente hasta” es anterior a la emisión');
+      let rid;
+      if (ed) { Object.assign(ed, r); rid = ed.id; for (const k of Object.keys(S.notified)) if (k.startsWith('rec|rec-' + ed.id)) delete S.notified[k]; }
+      else {
+        let att = [];
+        if (pendingFile) { const fid = uid(); try { await files.put(fid, pendingFile.data); att = [{ id: fid, name: pendingFile.name, mime: pendingFile.mime }]; } catch (e) { toast('No se pudo guardar la foto'); } }
+        rid = uid(); S.recetas.push({ ...r, id: rid, profileId: S.active, created: new Date().toISOString(), archived: false, attachments: att });
+      }
+      save(); medsTab = 'rec'; if (view !== 'meds') setView('meds'); else render();
+      toast('Receta guardada ✓'); recetaSheet(rid);
+    };
+    s.querySelector('#rDel') && (s.querySelector('#rDel').onclick = async () => {
+      if (!await confirmBox('Eliminar receta', `¿Eliminar esta receta y sus fotos? Los medicamentos creados desde ella se mantienen.`, 'Eliminar', true)) return recetaForm(id);
+      const atts = ed.attachments || []; S.recetas = S.recetas.filter(x => x.id !== ed.id); save();
+      for (const x of atts) await releaseFile(x.id);
+      toast('Receta eliminada'); render();
+    });
+  });
+  draw();
+}
+function presetFromItem(r, it, i) {
+  let schedule = { type: 'daily', times: ['08:00'], everyHours: 8, startTime: '08:00', weekdays: [1, 3, 5], everyDays: 2 };
+  if (it.freqHours && it.freqHours >= 2 && it.freqHours <= 72) schedule = { ...schedule, type: 'hours', everyHours: it.freqHours };
+  else if (it.timesPerDay) schedule.times = ({ 1: ['08:00'], 2: ['08:00', '20:00'], 3: ['08:00', '14:00', '20:00'], 4: ['08:00', '12:00', '16:00', '20:00'] })[it.timesPerDay] || ['08:00'];
+  const today = ymd(new Date()), end = itemEnd(r, it);
+  return { name: it.name, dose: it.dose || '', unit: it.unit || 'comprimido', perDose: it.perDose || 1, schedule,
+    startDate: end && end < today ? (r.date || end) : today, endDate: end, notes: it.indic || '', recetaId: r.id, recetaItem: i };
+}
+function recetaSheet(id) {
+  const r = recetaById(id); if (!r) return;
+  const st = recetaStatus(r);
+  const kv = (k, v) => v ? `<div class="kv"><span class="k">${k}</span><div class="grow">${v}</div></div>` : '';
+  let body = `<div style="font-size:21px;font-weight:700;margin-bottom:8px;line-height:1.25">📄 ${esc(recetaTitle(r))}</div>
+    <div class="alert ${st.level === 'bad' ? 'bad' : st.level === 'warn' ? 'warn' : 'info'}" style="margin:0 0 10px"><div><b>${esc(st.text)}</b>${r.validUntil && !r.archived ? `<br><span class="small">Aviso ${Number(r.renewDays ?? 7)} días antes y el día del vencimiento.</span>` : ''}</div></div>
+    ${kv('👤', esc(r.doctor))}${kv('📅', r.date ? 'Emitida el ' + esc(fmtDayLong(parseYmd(r.date))) : '')}${kv('📝', r.notes ? esc(r.notes).replace(/\n/g, '<br>') : '')}
+    <h2>Medicamentos</h2><div class="card">`;
+  (r.items || []).forEach((it, i) => {
+    const e = itemEnd(r, it), linked = S.meds.find(m => m.recetaId === r.id && m.recetaItem === i);
+    body += `<div class="set"><div class="t">${esc(it.name)}${it.dose ? ' <span class="muted" style="font-weight:500">' + esc(it.dose) + '</span>' : ''}</div>
+      <div class="d">${esc(it.indic || '')}${it.chronic ? ' · Uso crónico' : e ? ` · Hasta el ${esc(fmtDayShort(parseYmd(e)))}` : it.days ? ` · ${it.days} días` : ''}</div>
+      <div class="acts">${linked ? `<span class="tag ok">✓ En mis medicamentos</span>` : (() => {
+        const same = myMeds().find(m => !m.recetaId && normName(m.name) && (normName(m.name).startsWith(normName(it.name)) || normName(it.name).startsWith(normName(m.name))));
+        return (same ? `<button class="btn sm pri" data-link="${i}|${same.id}">🔗 Vincular a mi ${esc(same.name)}</button>` : '') + `<button class="btn sm ${same ? 'ghost' : ''}" data-mk="${i}">➕ Crear recordatorio${same ? ' nuevo' : ' de toma'}</button>`;
+      })()}</div></div>`;
+  });
+  body += `</div><h2>Foto de la receta</h2>
+    <div class="thumbs">${(r.attachments || []).map(x => `<div class="thumb" data-f="${x.id}" data-mime="${esc(x.mime)}">${x.mime === 'application/pdf' ? '📄' : ''}</div>`).join('')}
+      <label class="thumb" style="font-size:15px;text-align:center;color:var(--pri);font-weight:600">＋<br>Adjuntar<input type="file" id="attIn" accept="image/*,application/pdf" hidden></label></div>
+    <div style="display:grid;gap:10px;margin-top:20px">
+      ${!r.archived ? '<button class="btn pri" id="xRenew">Ya renové la receta</button>' : '<button class="btn" id="xUnarch">Reactivar</button>'}
+      <button class="btn ghost" id="xEdit">Editar</button>
+      ${!r.archived ? '<button class="btn ghost" id="xArch">Archivar (ya no la uso)</button>' : ''}</div>`;
+  openSheet('Receta', body, s => {
+    const on = (q, fn) => { const el = s.querySelector(q); if (el) el.onclick = fn; };
+    on('#xEdit', () => recetaForm(id));
+    on('#xArch', () => { r.archived = true; save(); toast('Receta archivada'); closeSheet(); render(); });
+    on('#xUnarch', () => { r.archived = false; save(); recetaSheet(id); render(); });
+    on('#xRenew', () => openSheet('Receta renovada', `<p style="margin-top:0">La receta anterior quedará archivada (sin avisos). ¿Quieres fotografiar la nueva ahora?</p>
+      <button class="btn pri block" id="nPhoto">📷 Fotografiar la nueva</button><button class="btn ghost block" id="nLater" style="margin-top:10px">Solo archivar la anterior</button>`, s2 => {
+        s2.querySelector('#nPhoto').onclick = () => { r.archived = true; save(); render(); scanReceta(); };
+        s2.querySelector('#nLater').onclick = () => { r.archived = true; save(); toast('Receta archivada'); closeSheet(); render(); };
+      }));
+    s.querySelectorAll('[data-mk]').forEach(b => b.onclick = () => medForm(null, presetFromItem(r, r.items[+b.dataset.mk], +b.dataset.mk)));
+    s.querySelectorAll('[data-link]').forEach(b => b.onclick = () => {
+      const [i, mid] = b.dataset.link.split('|'), m = medById(mid); if (!m) return;
+      m.recetaId = r.id; m.recetaItem = +i; save(); toast(`${m.name} vinculado a la receta ✓`); recetaSheet(id); render();
+    });
+    s.querySelector('#attIn').onchange = async e => {
+      const file = e.target.files[0]; if (!file) return;
+      try { const f = await prepFile(file); const fid = uid(); await files.put(fid, f.data); (r.attachments ||= []).push({ id: fid, name: f.name, mime: f.mime }); save(); recetaSheet(id); }
+      catch (err) { toast(err.message || 'No se pudo adjuntar'); }
+    };
+    for (const el of s.querySelectorAll('.thumb[data-f]')) {
+      el.onclick = () => viewRecFile(id, el.dataset.f);
+      if (el.dataset.mime !== 'application/pdf') files.get(el.dataset.f).then(d => { if (d) el.style.backgroundImage = `url("${d}")`; }).catch(() => { });
+    }
+  });
+}
+async function viewRecFile(rid, fid) {
+  const r = recetaById(rid), x = (r.attachments || []).find(y => y.id === fid); if (!x) return;
+  const d = await files.get(fid).catch(() => null); if (!d) return toast('El archivo no está en este teléfono');
+  const isPdf = x.mime === 'application/pdf';
+  openSheet('Receta', `${isPdf ? '<div style="font-size:64px;text-align:center">📄</div>' : `<img src="${d}" style="width:100%;border-radius:12px">`}
+    <div style="display:grid;gap:10px;margin-top:14px">${isPdf ? '<button class="btn pri" id="vOpen">Abrir PDF</button>' : ''}
+    <button class="btn" id="vShare">Compartir / enviar (ej. a la farmacia)</button><button class="btn bad" id="vDel">Quitar foto</button><button class="btn ghost" id="vBack">Volver</button></div>`, s => {
+    s.querySelector('#vBack').onclick = () => recetaSheet(rid);
+    s.querySelector('#vOpen') && (s.querySelector('#vOpen').onclick = () => { const u = URL.createObjectURL(dataUrlToBlob(d)); const el = document.createElement('a'); el.href = u; el.target = '_blank'; document.body.appendChild(el); el.click(); el.remove(); });
+    s.querySelector('#vShare').onclick = async () => {
+      const blob = dataUrlToBlob(d), file = new File([blob], x.name || 'receta', { type: x.mime });
+      try { if (navigator.canShare && navigator.canShare({ files: [file] })) return await navigator.share({ files: [file], title: 'Receta' }); } catch (e) { if (e.name === 'AbortError') return; }
+      const u = URL.createObjectURL(blob), el = document.createElement('a'); el.href = u; el.download = x.name || 'receta'; document.body.appendChild(el); el.click(); el.remove();
+    };
+    s.querySelector('#vDel').onclick = async () => {
+      if (!await confirmBox('Quitar foto', '¿Quitar esta foto de la receta?', 'Quitar', true)) return viewRecFile(rid, fid);
+      r.attachments = r.attachments.filter(y => y.id !== fid); save(); await releaseFile(fid); recetaSheet(rid);
+    };
+  });
+}
+function hoyRecetasHtml() {
+  const list = myRecetas().filter(r => { const st = recetaStatus(r); return st.level === 'warn' || st.level === 'bad'; });
+  return list.map(r => { const st = recetaStatus(r); return `<div class="alert ${st.level}" data-rec="${r.id}" style="cursor:pointer"><div class="grow"><b>📄 Receta: ${esc(recetaTitle(r))}</b><br>${esc(st.text)}</div><span>›</span></div>`; }).join('');
+}
+
 // ---------- AVISOS CON LA APP CERRADA (notificaciones push) ----------
 // El servidor solo recibe HORAS; los textos (nombres de medicamentos, citas) quedan en el teléfono.
 const PUSH_URL_DEFAULT = 'https://pastillero-push.msothersm.workers.dev';
@@ -1558,6 +1824,7 @@ function upcomingItems() {
       out.push({ at: f, title: `${ty.i} ${a.title}${who(a.profileId)}`, body: `${rel}${a.time ? ' a las ' + a.time : ''}${a.place ? ' · ' + a.place : ''}${a.prep ? ' · ' + a.prep : ''}`, tag: 'appt-' + a.id });
     }
   }
+  for (const it of recetaReminders(now + 1, end)) out.push(it);
   if (S.push && S.push.pingAt > now - 120000) out.push({ at: S.push.pingAt, title: '🔔 Aviso inmediato de Pastillero', body: 'La conexión de avisos funciona ✓', tag: 'ping' });
   if (S.push && S.push.testAt > now) out.push({ at: S.push.testAt, title: '💊 Prueba de Pastillero', body: 'Si ves esto con la app cerrada, los avisos funcionan ✓', tag: 'test' });
   return out.sort((a, b) => a.at - b.at).slice(0, 900);
@@ -1645,7 +1912,7 @@ function pillSvg() { return `<svg viewBox="0 0 64 64" aria-hidden="true"><g tran
 // ---------- arranque ----------
 load();
 $('#tabs').addEventListener('click', e => { const b = e.target.closest('button[data-v]'); if (b) setView(b.dataset.v); });
-$('#fab').onclick = () => view === 'citas' ? scanSheet() : medForm();
+$('#fab').onclick = () => view === 'citas' ? scanSheet() : (medsTab === 'rec' ? scanReceta() : medForm());
 $('#profileChip').onclick = profileSwitcher;
 window.addEventListener('scroll', () => $('#top').classList.toggle('scrolled', scrollY > 4), { passive: true });
 document.addEventListener('pointerdown', unlockAudio, { once: true });
