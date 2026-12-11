@@ -313,7 +313,7 @@ function defaultState() {
 function load() {
   try { const r = localStorage.getItem(KEY); S = r ? JSON.parse(r) : defaultState(); }
   catch (e) { S = defaultState(); }
-  S.profiles ||= []; S.meds ||= []; S.logs ||= []; S.settings ||= { sound: true }; S.notified ||= {}; S.appts ||= []; S.recetas ||= [];
+  S.profiles ||= []; S.meds ||= []; S.logs ||= []; S.settings ||= { sound: true }; S.notified ||= {}; S.appts ||= []; S.recetas ||= []; S.sync ||= {}; S.tomb ||= {};
   if (!S.profiles.length) S.profiles.push({ id: uid(), name: 'Yo' });
   if (!S.profiles.find(p => p.id === S.active)) S.active = S.profiles[0].id;
   // limpiar marcas de notificación antiguas (> 3 días)
@@ -329,6 +329,7 @@ function save() {
   catch (e) { toast('No se pudo guardar en este dispositivo'); }
   logIdx = null;
   if (typeof schedulePushSync === 'function') schedulePushSync();
+  if (typeof scheduleSync === 'function') scheduleSync();
 }
 const profile = () => S.profiles.find(p => p.id === S.active);
 const myMeds = () => S.meds.filter(m => m.profileId === S.active);
@@ -416,16 +417,42 @@ function stockStatus(m) {
 }
 
 // ---------- registro de tomas ----------
+// ---------- STOCK POR EVENTOS (sincronizable) ----------
+// stock = valor de referencia + reposiciones − tomas registradas desde esa referencia (− consumo programado si es "solo stock")
+const r2 = n => Math.round(n * 100) / 100;
+const logRec = l => l.rec || Date.parse(l.takenAt) || 0;
+function recomputeStock(m) {
+  if (!m) return;
+  if (!m.stockRef) m.stockRef = { value: Number(m.stock) || 0, at: m.autoFrom || Date.now() };
+  const ref = m.stockRef; let v = Number(ref.value) || 0;
+  for (const l of S.logs) {
+    if (l.medId !== m.id || logRec(l) <= ref.at) continue;
+    if (l.status === 'taken') v -= Number(l.units || 0);
+    else if (l.status === 'refill') v += Number(l.delta || 0);
+  }
+  if (m.stockOnly && m.active) {
+    const now = Date.now();
+    for (let d = startOfDay(new Date(ref.at)); d <= now; d = addDays(d, 1))
+      for (const x of dosesForDay(m, d)) { const t = x.time.getTime(); if (t > ref.at && t <= now) v -= Number(m.perDose) || 0; }
+  }
+  m.stock = Math.max(0, r2(v));
+}
+function setStock(m, value) { m.stockRef = { value: Number(value) || 0, at: Date.now() }; recomputeStock(m); }
+function refillStock(m, delta) {
+  S.logs.push({ id: uid(), profileId: m.profileId, medId: m.id, status: 'refill', delta: Number(delta), rec: Date.now(), takenAt: new Date().toISOString() });
+  recomputeStock(m);
+}
+function recomputeAll() { for (const m of S.meds) recomputeStock(m); }
 function takeDose(key, when) {
   stopSound();
   const [medId] = key.split('|'); const m = medById(medId); if (!m) return;
   if (logMap().has(key)) return;
-  const units = Math.min(Number(m.perDose) || 0, Math.max(0, Number(m.stock) || 0));
+  const units = Number(m.perDose) || 0;
   const parts = key.split('|');
   S.logs.push({ id: uid(), profileId: m.profileId, medId, key, scheduled: parts[1] !== 'extra' ? `${parts[1]}T${parts[2]}` : null,
-    takenAt: (when || new Date()).toISOString(), status: 'taken', units });
-  m.stock = Math.round((Number(m.stock) - units) * 100) / 100;
-  save();
+    takenAt: (when || new Date()).toISOString(), status: 'taken', units, rec: Date.now() });
+  recomputeStock(m);
+  save(); if (typeof scheduleSync === 'function') scheduleSync(400);
 }
 function skipDose(key) {
   const [medId] = key.split('|'); const m = medById(medId); if (!m || logMap().has(key)) return;
@@ -436,8 +463,7 @@ function skipDose(key) {
 function undoDose(key) {
   const i = S.logs.findIndex(l => l.key === key); if (i < 0) return;
   const l = S.logs[i], m = medById(l.medId);
-  if (m && l.status === 'taken') m.stock = Math.round((Number(m.stock) + Number(l.units || 0)) * 100) / 100;
-  S.logs.splice(i, 1); save();
+  S.logs.splice(i, 1); markDeleted(l.id); recomputeStock(m); save();
 }
 
 // ---------- UI general ----------
@@ -462,6 +488,7 @@ function render() {
 
 const sheet = $('#sheet');
 function openSheet(title, body, onMount) {
+  delete sheet.dataset.install;
   sheet.innerHTML = `<div class="hd"><div class="t">${esc(title)}</div><button class="iconbtn" data-close aria-label="Cerrar">
     <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
     <div class="bd">${body}</div>`;
@@ -520,6 +547,7 @@ function renderHoy() {
     <button class="iconbtn" id="nextDay" aria-label="Día siguiente"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M9 6l6 6-6 6"/></svg></button>
   </div>`;
 
+  h += syncBadge();
   if (!meds.length) {
     h += `<div class="card empty" style="margin-top:12px">${pillSvg()}<div class="t">Aún no hay medicamentos</div>
       <p class="muted" style="margin:0 0 16px">Agrega cada medicamento con su horario y stock. La app te avisará cuándo tomarlo y cuándo comprar más.</p>
@@ -577,6 +605,7 @@ function bindHoy() {
   $('#prevDay') && ($('#prevDay').onclick = () => { viewDay = addDays(viewDay, -1); renderHoy(); });
   $('#nextDay') && ($('#nextDay').onclick = () => { viewDay = addDays(viewDay, 1); renderHoy(); });
   $('#goToday') && ($('#goToday').onclick = e => { e.preventDefault(); viewDay = startOfDay(new Date()); renderHoy(); });
+  $('#syncNow') && ($('#syncNow').onclick = e => { e.preventDefault(); syncAll().then(() => toast(shared(S.active) && shared(S.active).err ? '⚠ ' + shared(S.active).err : 'Sincronizado ✓')); });
   $('#addFirst') && ($('#addFirst').onclick = () => medForm());
   $('#askNotif') && ($('#askNotif').onclick = askNotifications);
   $('#instBtn') && ($('#instBtn').onclick = doInstall);
@@ -684,11 +713,11 @@ function refillSheet(id) {
       s.querySelectorAll('[data-q]').forEach(b => b.onclick = () => { s.querySelector('#rAdd').value = b.dataset.q; });
       s.querySelector('#rOk').onclick = () => {
         const v = parseFloat(s.querySelector('#rAdd').value.replace(',', '.')); if (!(v > 0)) return toast('Ingresa una cantidad');
-        m.stock = Math.round((Number(m.stock) + v) * 100) / 100; resetStockNotice(m); save(); closeSheet(); toast(`Stock: ${qty(m.stock, m.unit)}`); render();
+        refillStock(m, v); resetStockNotice(m); save(); closeSheet(); toast(`Stock: ${qty(m.stock, m.unit)}`); render();
       };
       s.querySelector('#rSetOk').onclick = () => {
         const v = parseFloat(String(s.querySelector('#rSet').value).replace(',', '.')); if (!(v >= 0)) return toast('Valor no válido');
-        m.stock = v; resetStockNotice(m); save(); closeSheet(); toast('Stock actualizado'); render();
+        setStock(m, v); resetStockNotice(m); save(); closeSheet(); toast('Stock actualizado'); render();
       };
     });
 }
@@ -794,7 +823,10 @@ function medForm(id, preset) {
         active: g('#fActive').checked, stockOnly: g('#fStockOnly').checked, photoId: m.photoId || '', alertDays: Math.max(1, parseInt(g('#fAlert').value) || 5) };
       if (data.stockOnly) data.autoFrom = (ed && ed.stockOnly && ed.autoFrom) || Date.now();
       if (ed && ed.photoId && ed.photoId !== data.photoId) { const old = ed.photoId; setTimeout(() => files.del(old).catch(() => { }), 0); }
-      if (ed) Object.assign(ed, data); else S.meds.push({ id: uid(), profileId: S.active, created: new Date().toISOString(), ...(m.recetaId ? { recetaId: m.recetaId, recetaItem: m.recetaItem } : {}), ...data });
+      const prevStock = ed ? ed.stock : null;
+      const prevOnly = ed ? !!ed.stockOnly : false;
+      if (ed) { Object.assign(ed, data); if (Number(data.stock) !== Number(prevStock) || prevOnly !== !!data.stockOnly) setStock(ed, data.stock); else recomputeStock(ed); }
+      else S.meds.push({ id: uid(), profileId: S.active, created: new Date().toISOString(), ...(m.recetaId ? { recetaId: m.recetaId, recetaItem: m.recetaItem } : {}), ...data, stockRef: { value: Number(data.stock) || 0, at: Date.now() } });
       if (ed) resetStockNotice(ed);
       save(); closeSheet(); toast(ed ? 'Cambios guardados' : 'Medicamento agregado'); render();
       if (S.calExported) setTimeout(() => toast('Recuerda volver a exportar al calendario'), 2800);
@@ -880,7 +912,8 @@ const slug = s => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^
 function renderAjustes() {
   const perm = 'Notification' in window ? Notification.permission : 'unsupported';
   const permTxt = { granted: '✓ Activados', denied: 'Bloqueados en el teléfono', default: 'Sin activar', unsupported: 'No disponibles en este navegador' }[perm];
-  let h = `<h2>Recordatorios</h2><div class="card">
+  let h = `<h2>Compartir la app</h2><div class="card pad"><div class="row"><div class="grow"><b>Invita a tu familia</b><div class="small muted">Código QR para escanear, o envío por WhatsApp con las instrucciones.</div></div><button class="btn pri" id="aInvite">📤 Invitar</button></div></div>
+  <h2>Recordatorios</h2><div class="card">
     <div class="set"><div class="t">Avisos (también con la app cerrada)</div><div class="d">Estado: <b>${pushOn() ? (S.push.err ? '⚠ ' + esc(S.push.err) : '✓ Activados' + (S.push.last ? ' · sincronizado ' + esc(hm(new Date(S.push.last))) : '')) : permTxt === '✓ Activados' ? 'Permiso dado, falta activar' : permTxt}</b>. Llegan a la hora de cada toma, se repiten hasta que la registras, antes de tus citas y cuando queda poco stock.</div>
       <div class="acts">${perm !== 'denied' && perm !== 'unsupported' ? `<button class="btn sm ${pushOn() ? 'ghost' : 'pri'}" id="aNotif">${pushOn() ? 'Reactivar' : 'Activar avisos'}</button>` : ''}${pushOn() ? '<button class="btn sm pri" id="aTest">Probar con la app cerrada</button>' : ''}</div>
       <div class="d" style="margin-top:8px">Los textos de los avisos se arman en tu teléfono: al servicio de avisos solo se le envían las horas, nunca nombres de medicamentos ni citas.</div>
@@ -911,9 +944,11 @@ function renderAjustes() {
   <h2>Personas en este teléfono</h2><div class="card pad">
     <div class="d small muted" style="margin-bottom:6px">Útil si llevas también los medicamentos de un familiar. Cada persona tiene sus propios medicamentos, citas e historial.</div>
     ${S.profiles.map(p => `<div class="prof"><div class="av">${esc((p.name.trim()[0] || '?').toUpperCase())}</div><div class="grow"><b>${esc(p.name)}</b><div class="small muted">${S.meds.filter(m => m.profileId === p.id).length} medicamentos${p.id === S.active ? ' · activa' : ''}</div></div>
+      <button class="btn sm ${shared(p.id) ? 'pri' : 'ghost'}" data-share="${p.id}">${shared(p.id) ? '🔗 Vinculado' : '🔗 Compartir'}</button>
       <button class="btn sm ${p.simple ? 'pri' : 'ghost'}" data-simple="${p.id}">${p.simple ? '✓ Modo simple' : 'Modo simple'}</button>
       <button class="btn sm ghost" data-ren="${p.id}">Renombrar</button>${S.profiles.length > 1 ? `<button class="iconbtn" data-delp="${p.id}" aria-label="Eliminar">✕</button>` : ''}</div>`).join('')}
-    <button class="btn sm" id="aAddP" style="margin-top:12px">+ Agregar persona</button></div>
+    <div class="row" style="margin-top:12px;flex-wrap:wrap"><button class="btn sm" id="aAddP">+ Agregar persona</button><button class="btn sm ghost" id="aJoin">📲 Unirme con un código</button></div>
+    <div class="small muted" style="margin-top:8px">Con <b>Compartir</b>, dos teléfonos llevan los mismos datos de una persona (por ejemplo, tú y tu mamá): sus tomas, stock, recetas y citas se sincronizan cifradas.</div></div>
 
   <h2>Respaldo</h2><div class="card">
     <div class="set"><div class="t">Copia de seguridad</div><div class="d">Tus datos se guardan solo en este teléfono. Haz una copia de vez en cuando (por ejemplo, envíatela por correo) para no perderlos si cambias de teléfono.</div>
@@ -933,6 +968,7 @@ function renderAjustes() {
   $('#aNotif') && ($('#aNotif').onclick = askNotifications);
   $('#instBtn') && ($('#instBtn').onclick = doInstall);
   $('#aTest') && ($('#aTest').onclick = testPush);
+  $('#aInvite').onclick = qrSheet;
   $('#aIe').onchange = e => { S.settings.insistEvery = +e.target.value; save(); toast('Guardado'); };
   $('#aIf').onchange = e => { S.settings.insistFor = +e.target.value; save(); toast('Guardado'); };
   $('#aSnd').onchange = e => { S.settings.soundName = e.target.value; S.settings.sound = e.target.value !== 'none'; save(); playSound(e.target.value); };
@@ -945,6 +981,8 @@ function renderAjustes() {
   $('#aImp').onclick = () => $('#aFile').click();
   $('#aFile').onchange = importBackup;
   $('#aAddP').onclick = () => profileNameSheet();
+  document.querySelectorAll('[data-share]').forEach(b => b.onclick = () => shareSheet(b.dataset.share));
+  $('#aJoin').onclick = joinSheet;
   document.querySelectorAll('[data-simple]').forEach(b => b.onclick = async () => {
     const p = S.profiles.find(x => x.id === b.dataset.simple);
     if (!p.simple) {
@@ -958,7 +996,7 @@ function renderAjustes() {
     if (!await confirmBox('Eliminar persona', `¿Eliminar a <b>${esc(p.name)}</b> con todos sus medicamentos, citas e historial?`, 'Eliminar', true)) return;
     const ids = new Set(S.meds.filter(m => m.profileId === p.id).map(m => m.id));
     S.meds = S.meds.filter(m => !ids.has(m.id)); S.logs = S.logs.filter(l => !ids.has(l.medId));
-    S.appts = S.appts.filter(a => a.profileId !== p.id); S.recetas = S.recetas.filter(r => r.profileId !== p.id);
+    S.appts = S.appts.filter(a => a.profileId !== p.id); S.recetas = S.recetas.filter(r => r.profileId !== p.id); delete S.sync[p.id];
     S.profiles = S.profiles.filter(x => x.id !== p.id); if (S.active === p.id) S.active = S.profiles[0].id;
     save(); render();
   });
@@ -1147,13 +1185,13 @@ async function notify(title, body, tag, data) {
   } catch (e) { try { new Notification(title, { body, tag }); } catch (_) { } }
 }
 function tick() {
-  autoStock();
+  recomputeAll();
   const now = Date.now(), today = startOfDay(new Date()), lm = logMap();
   let changed = false;
   const multi = S.profiles.length > 1;
   for (const m of S.meds) {
     const who = multi ? ` (${(S.profiles.find(p => p.id === m.profileId) || {}).name})` : '';
-    for (const d of (m.stockOnly ? [] : dosesForDay(m, today))) {
+    for (const d of ((m.stockOnly || isCarer(m.profileId)) ? [] : dosesForDay(m, today))) {
       if (lm.has(d.key)) continue;
       const late = now - d.time.getTime();
       if (late < 0 || late > 3 * 3600000) continue;
@@ -1170,6 +1208,7 @@ function tick() {
   }
   if (tickAppts(now, today)) changed = true;
   if (tickRecetas(now)) changed = true;
+  tickCarer();
   if (changed) save();
 }
 
@@ -1910,7 +1949,15 @@ function upcomingItems() {
   const today = startOfDay(new Date());
   for (const m of S.meds) {
     if (!m.active) continue;
-    for (let i = 0; i < 8; i++) for (const d of (m.stockOnly ? [] : dosesForDay(m, addDays(today, i)))) {
+    if (isCarer(m.profileId) && !m.stockOnly) {
+      const st = S.sync[m.profileId], after = (st.checkAfter || 30) * 60000, pn = (S.profiles.find(p => p.id === m.profileId) || {}).name || '';
+      for (let i = 0; i < 8; i++) for (const d of dosesForDay(m, addDays(today, i))) {
+        const t = d.time.getTime() + after; if (t <= now || t > end || lm.has(d.key)) continue;
+        out.push({ at: t, title: `⚠ ${pn} no ha registrado su remedio`, body: `${m.name} de las ${d.t} aún no está registrado`, tag: 'chk-' + d.key,
+          check: { url: pushUrl(), gid: st.gid || '', key: d.key, ok: `✓ ${pn} tomó ${m.name}`, t: d.t } });
+      }
+    }
+    for (let i = 0; i < 8; i++) for (const d of ((m.stockOnly || isCarer(m.profileId)) ? [] : dosesForDay(m, addDays(today, i)))) {
       if (lm.has(d.key)) continue;
       const t = d.time.getTime(), w = who(m.profileId);
       if (t > now && t <= end) out.push({ at: t, title: `💊 ${m.name}${w}`, body: `${qty(m.perDose, m.unit)}${m.dose ? ' de ' + m.dose : ''} · ${d.t}${m.notes ? ' · ' + m.notes : ''}`, tag: d.key, key: d.key });
@@ -2007,9 +2054,285 @@ async function testPush() {
     <button class="btn pri block" id="tOk">Entendido</button>`, s => s.querySelector('#tOk').onclick = closeSheet);
 }
 
+
+// ---------- SINCRONIZACIÓN FAMILIAR (cifrada de extremo a extremo) ----------
+// El servidor solo guarda un bloque cifrado con el código familiar; sin el código no se puede leer.
+const SYNC_ALPHA = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const normCode = c => String(c || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+const fmtCode = c => normCode(c).replace(/(.{4})(.{4})(.*)/, '$1-$2-$3');
+function genCode() { const a = crypto.getRandomValues(new Uint8Array(10)); return [...a].map(x => SYNC_ALPHA[x % 32]).join(''); }
+function markDeleted(id) { if (!id) return; (S.tomb ||= {})[id] = Date.now(); }
+const shared = pid => S.sync && S.sync[pid];
+const isCarer = pid => !!(shared(pid) && S.sync[pid].role === 'carer');
+const LOCAL_FIELDS = ['photoId', 'attachments', 'autoFrom', 'stock', 'simple'];
+const strip = o => { const c = { ...o }; for (const f of LOCAL_FIELDS) delete c[f]; return c; };
+function stable(v) {
+  if (Array.isArray(v)) return '[' + v.map(stable).join(',') + ']';
+  if (v && typeof v === 'object') return '{' + Object.keys(v).filter(k => k !== 'upd' && v[k] !== undefined).sort().map(k => JSON.stringify(k) + ':' + stable(v[k])).join(',') + '}';
+  return JSON.stringify(v === undefined ? null : v);
+}
+function hstr(str) { let h = 5381; for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) | 0; return (h >>> 0).toString(36) + str.length.toString(36); }
+const hobj = o => hstr(stable(strip(o)));
+const b64e = u8 => { let s = ''; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); };
+const b64d = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+async function gz(u8, dir) {
+  if (typeof CompressionStream === 'undefined') return null;
+  const st = new Blob([u8]).stream().pipeThrough(dir === 'c' ? new CompressionStream('gzip') : new DecompressionStream('gzip'));
+  return new Uint8Array(await new Response(st).arrayBuffer());
+}
+const keyCache = {};
+async function grpKeys(code) {
+  const n = normCode(code); if (keyCache[n]) return keyCache[n];
+  const enc = new TextEncoder();
+  const gid = [...new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode('pastillero-grupo:' + n)))].map(b => b.toString(16).padStart(2, '0')).join('').slice(0, 40);
+  const base = await crypto.subtle.importKey('raw', enc.encode(n), 'PBKDF2', false, ['deriveKey']);
+  const key = await crypto.subtle.deriveKey({ name: 'PBKDF2', salt: enc.encode('pastillero-cifrado-v1'), iterations: 200000, hash: 'SHA-256' }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  try { await pq.set('gk:' + gid, key); } catch (e) { } // para que el service worker pueda verificar tomas
+  return (keyCache[n] = { gid, key });
+}
+async function encBundle(key, obj) {
+  let u8 = new TextEncoder().encode(JSON.stringify(obj)), z = 0;
+  const c = await gz(u8, 'c').catch(() => null); if (c) { u8 = c; z = 1; }
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const data = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, u8));
+  return { iv: b64e(iv), data: b64e(data), z };
+}
+async function decBundle(key, j) {
+  let u8 = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64d(j.iv) }, key, b64d(j.data)));
+  if (j.z) u8 = await gz(u8, 'd');
+  return JSON.parse(new TextDecoder().decode(u8));
+}
+const COLS = ['meds', 'logs', 'appts', 'recetas'];
+function collect(pid) {
+  const p = S.profiles.find(x => x.id === pid);
+  const meds = S.meds.filter(m => m.profileId === pid);
+  const since = Math.min(Date.now() - 120 * 86400000, ...meds.map(m => (m.stockRef && m.stockRef.at) || Date.now()));
+  return { profile: p ? { id: p.id, name: p.name, upd: p.upd || 0 } : null, meds: meds.map(strip),
+    logs: S.logs.filter(l => l.profileId === pid && logRec(l) >= since).map(strip),
+    appts: S.appts.filter(a => a.profileId === pid).map(strip), recetas: S.recetas.filter(r => r.profileId === pid).map(strip) };
+}
+// marca con fecha de cambio todo lo que cambió en este teléfono desde la última sincronización
+function stamp(pid) {
+  const st = S.sync[pid], now = Date.now(); st.sh ||= {}; st.tomb ||= {};
+  const p = S.profiles.find(x => x.id === pid), present = new Set();
+  const items = [p, ...S.meds.filter(m => m.profileId === pid), ...S.logs.filter(l => l.profileId === pid), ...S.appts.filter(a => a.profileId === pid), ...S.recetas.filter(r => r.profileId === pid)].filter(Boolean);
+  for (const it of items) { present.add(it.id); const h = hobj(it); if (st.sh[it.id] !== h) { it.upd = now; st.sh[it.id] = h; } }
+  for (const id of (st.known || [])) if (!present.has(id) && !st.tomb[id]) st.tomb[id] = (S.tomb && S.tomb[id]) || now;
+}
+function mergeArr(a, b, tomb) {
+  const m = new Map();
+  for (const x of [...(a || []), ...(b || [])]) { const c = m.get(x.id); if (!c || (x.upd || 0) > (c.upd || 0)) m.set(x.id, x); }
+  return [...m.values()].filter(x => !(tomb[x.id] >= (x.upd || 0)));
+}
+function mergeBundles(L, R) {
+  const tomb = { ...(R.tomb || {}) }; for (const [k, v] of Object.entries(L.tomb || {})) tomb[k] = Math.max(tomb[k] || 0, v);
+  const out = { tomb, profile: (!R.profile || (L.profile && (L.profile.upd || 0) >= (R.profile.upd || 0))) ? L.profile : R.profile };
+  for (const c of COLS) out[c] = mergeArr(L[c], R[c], tomb);
+  return out;
+}
+function applyBundle(pid, B) {
+  const st = S.sync[pid];
+  let p = S.profiles.find(x => x.id === pid);
+  if (!p && B.profile) { p = { ...B.profile }; S.profiles.push(p); }
+  else if (p && B.profile && B.profile.name) { p.name = B.profile.name; p.upd = B.profile.upd; }
+  const keepLocal = (arr, incoming) => {
+    const old = new Map(arr.filter(x => x.profileId === pid).map(x => [x.id, x]));
+    return [...arr.filter(x => x.profileId !== pid), ...incoming.map(x => { const o = old.get(x.id) || {}; const k = {}; for (const f of LOCAL_FIELDS) if (o[f] !== undefined) k[f] = o[f]; return { ...x, ...k, profileId: pid }; })];
+  };
+  // los registros viejos que no viajan en el paquete se conservan
+  const sentLogs = new Set(B.logs.map(l => l.id));
+  const oldLogs = S.logs.filter(l => l.profileId === pid && !sentLogs.has(l.id) && !(B.tomb[l.id]) && logRec(l) < Date.now() - 120 * 86400000);
+  S.meds = keepLocal(S.meds, B.meds); S.logs = [...keepLocal(S.logs, B.logs), ...oldLogs];
+  S.appts = keepLocal(S.appts, B.appts); S.recetas = keepLocal(S.recetas, B.recetas);
+  st.tomb = Object.fromEntries(Object.entries(B.tomb || {}).filter(([, t]) => Date.now() - t < 90 * 86400000));
+  st.sh = {}; const items = [S.profiles.find(x => x.id === pid), ...S.meds, ...S.logs, ...S.appts, ...S.recetas].filter(x => x && (x.profileId === pid || x.id === pid));
+  for (const it of items) st.sh[it.id] = hobj(it);
+  st.known = items.map(x => x.id);
+  logIdx = null; for (const m of S.meds) if (m.profileId === pid) recomputeStock(m);
+}
+async function syncProfile(pid, depth = 0) {
+  const st = S.sync[pid]; if (!st) return;
+  const { gid, key } = await grpKeys(st.code); st.gid = gid;
+  stamp(pid);
+  const r = await fetch(pushUrl() + '/grp/' + gid, { cache: 'no-store' });
+  let remote = null, v = 0;
+  if (r.status === 200) { const j = await r.json(); v = j.v; remote = await decBundle(key, j); }
+  else if (r.status !== 404) throw new Error('servicio respondió ' + r.status);
+  const local = { ...collect(pid), tomb: st.tomb };
+  const merged = remote ? mergeBundles(local, remote) : local;
+  applyBundle(pid, merged);
+  const out = { ...collect(pid), tomb: st.tomb };
+  if (!remote || stable(out) !== stable({ ...remote, profile: remote.profile })) {
+    const pr = await fetch(pushUrl() + '/grp/' + gid, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...(await encBundle(key, out)), base: v }) });
+    if (pr.status === 409 && depth < 2) return syncProfile(pid, depth + 1);
+    if (!pr.ok) throw new Error('no se pudo guardar (' + pr.status + ')');
+    st.v = (await pr.json()).v;
+  } else st.v = v;
+  st.last = Date.now(); st.err = '';
+}
+let syncBusy = false, syncTimer = null;
+function scheduleSync(ms = 3000) { if (!S.sync || !Object.keys(S.sync).length) return; clearTimeout(syncTimer); syncTimer = setTimeout(syncAll, ms); }
+async function syncAll() {
+  if (syncBusy || !S.sync) return; syncBusy = true;
+  try {
+    for (const pid of Object.keys(S.sync)) {
+      try { await syncProfile(pid); } catch (e) { S.sync[pid].err = String(e.message || e); }
+    }
+    saveQuiet(); if (!sheet.open) render(); schedulePushSync();
+  } finally { syncBusy = false; }
+}
+// ----- pantallas de compartir / unirse -----
+function shareSheet(pid) {
+  const p = S.profiles.find(x => x.id === pid), st = shared(pid);
+  if (!st) {
+    openSheet('Compartir a ' + p.name, `
+      <p style="margin-top:0">Vas a vincular los datos de <b>${esc(p.name)}</b> (remedios, tomas, stock, recetas y citas) con otro teléfono. Los cambios de cualquiera de los dos teléfonos aparecerán en el otro.</p>
+      <div class="field"><label class="l">Este teléfono es de…</label>
+        <label class="switch"><span>Quien <b>cuida</b> a ${esc(p.name)} (recibo un aviso si no registra una toma)</span><input type="radio" name="role" value="carer" checked></label>
+        <label class="switch"><span><b>${esc(p.name)}</b>, que toma los remedios (recibe los avisos de toma)</span><input type="radio" name="role" value="patient"></label></div>
+      <button class="btn pri block" id="shGo">Generar código</button>
+      <p class="small muted">Los datos viajan cifrados con el código: el servidor no puede leerlos. Las fotos (recetas, remedios) no se comparten.</p>`, s => {
+      s.querySelector('#shGo').onclick = async () => {
+        const role = s.querySelector('input[name=role]:checked').value;
+        S.sync ||= {}; S.sync[pid] = { code: genCode(), role, checkAfter: 30, known: [], sh: {}, tomb: {} };
+        openSheet('Compartir a ' + p.name, '<div class="spin"></div><p class="muted" style="text-align:center">Preparando el código…</p>');
+        try { await syncProfile(pid); saveQuiet(); shareSheet(pid); schedulePushSync(); }
+        catch (e) { delete S.sync[pid]; saveQuiet(); openSheet('No se pudo compartir', `<p style="margin-top:0">⚠ ${esc(e.message || e)}</p><p class="small muted">Revisa la conexión. Si el error dice 404, falta actualizar el código del Worker en Cloudflare.</p>`); }
+      };
+    });
+    return;
+  }
+  openSheet(p.name + ' · vinculado', `
+    <p style="margin-top:0">Código familiar:</p>
+    <div style="font-size:34px;font-weight:800;letter-spacing:.08em;text-align:center;padding:14px;background:var(--pri-soft);color:var(--pri);border-radius:16px;font-variant-numeric:tabular-nums">${esc(fmtCode(st.code))}</div>
+    <div class="alert info" style="margin:12px 0"><div><b>En el otro teléfono:</b> abre Pastillero → <b>Ajustes</b> → <b>Unirme con un código</b> → escribe este código.</div></div>
+    <div class="kv"><span class="k">📱</span><div class="grow">Este teléfono: <b>${st.role === 'carer' ? 'cuidador' : esc(p.name)}</b></div><button class="btn sm ghost" id="shRole">Cambiar</button></div>
+    ${st.role === 'carer' ? `<div class="kv"><span class="k">⚠️</span><div class="grow">Avisarme si no registra la toma a los <select class="in" id="shChk" style="width:auto;display:inline-block">${[15, 30, 60, 120].map(n => `<option value="${n}" ${n === (st.checkAfter || 30) ? 'selected' : ''}>${n} min</option>`).join('')}</select></div></div>` : ''}
+    <div class="kv"><span class="k">🔄</span><div class="grow">${st.last ? 'Sincronizado ' + esc(new Date(st.last).toLocaleString('es-CL')) : 'Sin sincronizar'}${st.err ? `<br><span style="color:var(--bad)">⚠ ${esc(st.err)}</span>` : ''}</div><button class="btn sm" id="shNow">Ahora</button></div>
+    <button class="btn ghost block" id="shStop" style="margin-top:14px">Dejar de compartir en este teléfono</button>`, s => {
+    s.querySelector('#shRole').onclick = () => { st.role = st.role === 'carer' ? 'patient' : 'carer'; saveQuiet(); shareSheet(pid); render(); schedulePushSync(); };
+    s.querySelector('#shChk') && (s.querySelector('#shChk').onchange = e => { st.checkAfter = +e.target.value; saveQuiet(); schedulePushSync(); toast('Guardado'); });
+    s.querySelector('#shNow').onclick = async () => { s.querySelector('#shNow').disabled = true; await syncAll(); shareSheet(pid); toast(st.err ? '⚠ ' + st.err : 'Sincronizado ✓'); };
+    s.querySelector('#shStop').onclick = async () => {
+      if (!await confirmBox('Dejar de compartir', `Este teléfono dejará de recibir y enviar cambios de <b>${esc(p.name)}</b>. Los datos quedan aquí como están. El otro teléfono no se ve afectado.`, 'Dejar de compartir', true)) return shareSheet(pid);
+      delete S.sync[pid]; saveQuiet(); render(); schedulePushSync(); toast('Ya no se comparte');
+    };
+  });
+}
+function joinSheet() {
+  openSheet('Unirme con un código', `
+    <p style="margin-top:0">Escribe el código que aparece en el otro teléfono (Ajustes → Personas → Compartir).</p>
+    <input class="in" id="jCode" placeholder="XXXX-XXXX-XX" autocapitalize="characters" autocomplete="off" style="font-size:26px;text-align:center;letter-spacing:.08em;font-weight:700">
+    <div class="field" style="margin-top:14px"><label class="l">Este teléfono es de…</label>
+      <label class="switch"><span>La persona que <b>toma los remedios</b></span><input type="radio" name="jrole" value="patient" checked></label>
+      <label class="switch"><span>Quien la <b>cuida</b></span><input type="radio" name="jrole" value="carer"></label></div>
+    <label class="switch" style="margin-bottom:14px"><span>Usar <b>modo simple</b> (pantalla grande con un botón)</span><input type="checkbox" id="jSimple"></label>
+    <button class="btn pri block" id="jGo">Unirme</button>`, s => {
+    s.querySelector('#jGo').onclick = async () => {
+      const code = normCode(s.querySelector('#jCode').value);
+      if (code.length !== 10) return toast('El código tiene 10 letras y números');
+      const role = s.querySelector('input[name=jrole]:checked').value, simple = s.querySelector('#jSimple').checked;
+      openSheet('Uniendo…', '<div class="spin"></div><p class="muted" style="text-align:center">Descargando y descifrando…</p>');
+      try {
+        const { gid, key } = await grpKeys(code);
+        const r = await fetch(pushUrl() + '/grp/' + gid, { cache: 'no-store' });
+        if (r.status === 404) throw new Error('Código no encontrado. Revisa que esté bien escrito.');
+        if (!r.ok) throw new Error('El servicio respondió ' + r.status);
+        const B = await decBundle(key, await r.json());
+        if (!B.profile) throw new Error('El código no contiene datos');
+        const pid = B.profile.id;
+        S.sync ||= {}; S.sync[pid] = { code, role, checkAfter: 30, known: [], sh: {}, tomb: {} };
+        await syncProfile(pid);
+        const p = S.profiles.find(x => x.id === pid); if (simple) p.simple = true;
+        S.active = pid; simpleOverride = false; saveQuiet(); closeSheet(); setView('hoy'); schedulePushSync();
+        toast(`Vinculado con ${p.name} ✓`);
+      } catch (e) { openSheet('No se pudo unir', `<p style="margin-top:0">⚠ ${esc(e.message || e)}</p><button class="btn pri block" id="jBack">Volver a intentar</button>`, s2 => s2.querySelector('#jBack').onclick = joinSheet); }
+    };
+  });
+}
+// ----- verificación del cuidador (con la app abierta) -----
+let carerBusy = false;
+async function tickCarer() {
+  if (carerBusy || !S.sync) return;
+  const now = Date.now(), today = startOfDay(new Date());
+  const cand = [];
+  for (const m of S.meds) {
+    if (!isCarer(m.profileId) || !m.active || m.stockOnly) continue;
+    const after = (S.sync[m.profileId].checkAfter || 30) * 60000;
+    for (const d of dosesForDay(m, today)) { const t = d.time.getTime() + after; if (now >= t && now - t < 3 * 3600000 && !S.notified['chk|' + d.key]) cand.push(d); }
+  }
+  if (!cand.length) return;
+  carerBusy = true;
+  try {
+    await syncAll(); const lm = logMap();
+    for (const d of cand) {
+      S.notified['chk|' + d.key] = ymd(new Date());
+      const pn = (S.profiles.find(p => p.id === d.med.profileId) || {}).name || '';
+      const l = lm.get(d.key);
+      if (l && l.status === 'taken') notify(`✓ ${pn} tomó ${d.med.name}`, `Toma de las ${d.t} registrada a las ${hm(new Date(l.takenAt))}`, 'chk-' + d.key);
+      else if (!l) notify(`⚠ ${pn} no ha registrado su remedio`, `${d.med.name} de las ${d.t} aún no está registrado`, 'chk-' + d.key);
+    }
+    saveQuiet();
+  } finally { carerBusy = false; }
+}
+function syncBadge() {
+  const st = shared(S.active); if (!st) return '';
+  return `<div class="small" style="text-align:center;margin:-2px 0 6px;color:${st.err ? 'var(--bad)' : 'var(--muted)'}">🔗 Compartido${st.role === 'carer' ? ' · eres cuidador' : ''} · ${st.err ? '⚠ sin sincronizar' : st.last ? 'sincronizado ' + hm(new Date(st.last)) : 'sincronizando…'} <a href="#" id="syncNow" style="color:var(--pri)">↻</a></div>`;
+}
+
+// ---------- COMPARTIR E INSTALAR ----------
+const APP_URL = 'https://shgestion.github.io/Pastillero/';
+const QR_SVG = `<svg viewBox="0 0 33 33" xmlns="http://www.w3.org/2000/svg" style="width:100%;height:auto;display:block" shape-rendering="crispEdges"><rect width="33" height="33" fill="#fff"/><path d="M2,2H3V3H2zM3,2H4V3H3zM4,2H5V3H4zM5,2H6V3H5zM6,2H7V3H6zM7,2H8V3H7zM8,2H9V3H8zM10,2H11V3H10zM11,2H12V3H11zM12,2H13V3H12zM14,2H15V3H14zM15,2H16V3H15zM19,2H20V3H19zM24,2H25V3H24zM25,2H26V3H25zM26,2H27V3H26zM27,2H28V3H27zM28,2H29V3H28zM29,2H30V3H29zM30,2H31V3H30zM2,3H3V4H2zM8,3H9V4H8zM10,3H11V4H10zM14,3H15V4H14zM16,3H17V4H16zM18,3H19V4H18zM21,3H22V4H21zM22,3H23V4H22zM24,3H25V4H24zM30,3H31V4H30zM2,4H3V5H2zM4,4H5V5H4zM5,4H6V5H5zM6,4H7V5H6zM8,4H9V5H8zM10,4H11V5H10zM11,4H12V5H11zM13,4H14V5H13zM15,4H16V5H15zM17,4H18V5H17zM21,4H22V5H21zM24,4H25V5H24zM26,4H27V5H26zM27,4H28V5H27zM28,4H29V5H28zM30,4H31V5H30zM2,5H3V6H2zM4,5H5V6H4zM5,5H6V6H5zM6,5H7V6H6zM8,5H9V6H8zM11,5H12V6H11zM15,5H16V6H15zM18,5H19V6H18zM19,5H20V6H19zM21,5H22V6H21zM22,5H23V6H22zM24,5H25V6H24zM26,5H27V6H26zM27,5H28V6H27zM28,5H29V6H28zM30,5H31V6H30zM2,6H3V7H2zM4,6H5V7H4zM5,6H6V7H5zM6,6H7V7H6zM8,6H9V7H8zM10,6H11V7H10zM11,6H12V7H11zM12,6H13V7H12zM15,6H16V7H15zM16,6H17V7H16zM18,6H19V7H18zM19,6H20V7H19zM20,6H21V7H20zM21,6H22V7H21zM24,6H25V7H24zM26,6H27V7H26zM27,6H28V7H27zM28,6H29V7H28zM30,6H31V7H30zM2,7H3V8H2zM8,7H9V8H8zM11,7H12V8H11zM13,7H14V8H13zM14,7H15V8H14zM15,7H16V8H15zM16,7H17V8H16zM18,7H19V8H18zM20,7H21V8H20zM24,7H25V8H24zM30,7H31V8H30zM2,8H3V9H2zM3,8H4V9H3zM4,8H5V9H4zM5,8H6V9H5zM6,8H7V9H6zM7,8H8V9H7zM8,8H9V9H8zM10,8H11V9H10zM12,8H13V9H12zM14,8H15V9H14zM16,8H17V9H16zM18,8H19V9H18zM20,8H21V9H20zM22,8H23V9H22zM24,8H25V9H24zM25,8H26V9H25zM26,8H27V9H26zM27,8H28V9H27zM28,8H29V9H28zM29,8H30V9H29zM30,8H31V9H30zM11,9H12V10H11zM12,9H13V10H12zM14,9H15V10H14zM15,9H16V10H15zM18,9H19V10H18zM20,9H21V10H20zM21,9H22V10H21zM2,10H3V11H2zM5,10H6V11H5zM6,10H7V11H6zM7,10H8V11H7zM8,10H9V11H8zM9,10H10V11H9zM10,10H11V11H10zM14,10H15V11H14zM18,10H19V11H18zM19,10H20V11H19zM20,10H21V11H20zM21,10H22V11H21zM22,10H23V11H22zM23,10H24V11H23zM26,10H27V11H26zM28,10H29V11H28zM29,10H30V11H29zM30,10H31V11H30zM2,11H3V12H2zM3,11H4V12H3zM4,11H5V12H4zM5,11H6V12H5zM7,11H8V12H7zM10,11H11V12H10zM15,11H16V12H15zM16,11H17V12H16zM17,11H18V12H17zM19,11H20V12H19zM20,11H21V12H20zM21,11H22V12H21zM23,11H24V12H23zM25,11H26V12H25zM26,11H27V12H26zM28,11H29V12H28zM29,11H30V12H29zM2,12H3V13H2zM5,12H6V13H5zM6,12H7V13H6zM8,12H9V13H8zM10,12H11V13H10zM11,12H12V13H11zM13,12H14V13H13zM14,12H15V13H14zM15,12H16V13H15zM17,12H18V13H17zM23,12H24V13H23zM26,12H27V13H26zM28,12H29V13H28zM6,13H7V14H6zM9,13H10V14H9zM16,13H17V14H16zM19,13H20V14H19zM20,13H21V14H20zM23,13H24V14H23zM26,13H27V14H26zM27,13H28V14H27zM30,13H31V14H30zM2,14H3V15H2zM5,14H6V15H5zM7,14H8V15H7zM8,14H9V15H8zM10,14H11V15H10zM11,14H12V15H11zM12,14H13V15H12zM13,14H14V15H13zM14,14H15V15H14zM15,14H16V15H15zM16,14H17V15H16zM18,14H19V15H18zM22,14H23V15H22zM24,14H25V15H24zM25,14H26V15H25zM30,14H31V15H30zM2,15H3V16H2zM5,15H6V16H5zM7,15H8V16H7zM9,15H10V16H9zM13,15H14V16H13zM14,15H15V16H14zM16,15H17V16H16zM17,15H18V16H17zM18,15H19V16H18zM19,15H20V16H19zM20,15H21V16H20zM23,15H24V16H23zM24,15H25V16H24zM25,15H26V16H25zM26,15H27V16H26zM27,15H28V16H27zM28,15H29V16H28zM29,15H30V16H29zM30,15H31V16H30zM2,16H3V17H2zM3,16H4V17H3zM6,16H7V17H6zM7,16H8V17H7zM8,16H9V17H8zM10,16H11V17H10zM11,16H12V17H11zM14,16H15V17H14zM16,16H17V17H16zM17,16H18V17H17zM20,16H21V17H20zM21,16H22V17H21zM22,16H23V17H22zM24,16H25V17H24zM25,16H26V17H25zM28,16H29V17H28zM30,16H31V17H30zM2,17H3V18H2zM4,17H5V18H4zM7,17H8V18H7zM9,17H10V18H9zM10,17H11V18H10zM11,17H12V18H11zM13,17H14V18H13zM14,17H15V18H14zM15,17H16V18H15zM16,17H17V18H16zM18,17H19V18H18zM21,17H22V18H21zM24,17H25V18H24zM25,17H26V18H25zM26,17H27V18H26zM28,17H29V18H28zM30,17H31V18H30zM2,18H3V19H2zM3,18H4V19H3zM8,18H9V19H8zM9,18H10V19H9zM10,18H11V19H10zM11,18H12V19H11zM12,18H13V19H12zM14,18H15V19H14zM22,18H23V19H22zM25,18H26V19H25zM27,18H28V19H27zM2,19H3V20H2zM3,19H4V20H3zM13,19H14V20H13zM14,19H15V20H14zM17,19H18V20H17zM20,19H21V20H20zM21,19H22V20H21zM22,19H23V20H22zM26,19H27V20H26zM28,19H29V20H28zM29,19H30V20H29zM2,20H3V21H2zM3,20H4V21H3zM5,20H6V21H5zM7,20H8V21H7zM8,20H9V21H8zM11,20H12V21H11zM12,20H13V21H12zM13,20H14V21H13zM14,20H15V21H14zM15,20H16V21H15zM16,20H17V21H16zM17,20H18V21H17zM18,20H19V21H18zM21,20H22V21H21zM22,20H23V21H22zM23,20H24V21H23zM25,20H26V21H25zM26,20H27V21H26zM27,20H28V21H27zM30,20H31V21H30zM2,21H3V22H2zM3,21H4V22H3zM4,21H5V22H4zM10,21H11V22H10zM12,21H13V22H12zM13,21H14V22H13zM15,21H16V22H15zM18,21H19V22H18zM23,21H24V22H23zM27,21H28V22H27zM28,21H29V22H28zM2,22H3V23H2zM3,22H4V23H3zM5,22H6V23H5zM7,22H8V23H7zM8,22H9V23H8zM11,22H12V23H11zM14,22H15V23H14zM15,22H16V23H15zM17,22H18V23H17zM19,22H20V23H19zM20,22H21V23H20zM22,22H23V23H22zM23,22H24V23H23zM24,22H25V23H24zM25,22H26V23H25zM26,22H27V23H26zM27,22H28V23H27zM28,22H29V23H28zM29,22H30V23H29zM10,23H11V24H10zM11,23H12V24H11zM12,23H13V24H12zM14,23H15V24H14zM15,23H16V24H15zM17,23H18V24H17zM19,23H20V24H19zM20,23H21V24H20zM22,23H23V24H22zM26,23H27V24H26zM27,23H28V24H27zM2,24H3V25H2zM3,24H4V25H3zM4,24H5V25H4zM5,24H6V25H5zM6,24H7V25H6zM7,24H8V25H7zM8,24H9V25H8zM10,24H11V25H10zM12,24H13V25H12zM15,24H16V25H15zM17,24H18V25H17zM18,24H19V25H18zM21,24H22V25H21zM22,24H23V25H22zM24,24H25V25H24zM26,24H27V25H26zM27,24H28V25H27zM2,25H3V26H2zM8,25H9V26H8zM10,25H11V26H10zM11,25H12V26H11zM12,25H13V26H12zM15,25H16V26H15zM17,25H18V26H17zM18,25H19V26H18zM19,25H20V26H19zM22,25H23V26H22zM26,25H27V26H26zM29,25H30V26H29zM2,26H3V27H2zM4,26H5V27H4zM5,26H6V27H5zM6,26H7V27H6zM8,26H9V27H8zM10,26H11V27H10zM12,26H13V27H12zM13,26H14V27H13zM15,26H16V27H15zM17,26H18V27H17zM19,26H20V27H19zM21,26H22V27H21zM22,26H23V27H22zM23,26H24V27H23zM24,26H25V27H24zM25,26H26V27H25zM26,26H27V27H26zM27,26H28V27H27zM30,26H31V27H30zM2,27H3V28H2zM4,27H5V28H4zM5,27H6V28H5zM6,27H7V28H6zM8,27H9V28H8zM10,27H11V28H10zM11,27H12V28H11zM13,27H14V28H13zM16,27H17V28H16zM17,27H18V28H17zM18,27H19V28H18zM21,27H22V28H21zM23,27H24V28H23zM30,27H31V28H30zM2,28H3V29H2zM4,28H5V29H4zM5,28H6V29H5zM6,28H7V29H6zM8,28H9V29H8zM11,28H12V29H11zM13,28H14V29H13zM15,28H16V29H15zM16,28H17V29H16zM17,28H18V29H17zM20,28H21V29H20zM22,28H23V29H22zM23,28H24V29H23zM25,28H26V29H25zM26,28H27V29H26zM28,28H29V29H28zM29,28H30V29H29zM30,28H31V29H30zM2,29H3V30H2zM8,29H9V30H8zM15,29H16V30H15zM16,29H17V30H16zM18,29H19V30H18zM20,29H21V30H20zM23,29H24V30H23zM25,29H26V30H25zM27,29H28V30H27zM28,29H29V30H28zM30,29H31V30H30zM2,30H3V31H2zM3,30H4V31H3zM4,30H5V31H4zM5,30H6V31H5zM6,30H7V31H6zM7,30H8V31H7zM8,30H9V31H8zM10,30H11V31H10zM11,30H12V31H11zM15,30H16V31H15zM16,30H17V31H16zM17,30H18V31H17zM21,30H22V31H21zM22,30H23V31H22zM24,30H25V31H24zM25,30H26V31H25zM26,30H27V31H26zM27,30H28V31H27z" fill="#111"/></svg>`;
+const inviteText = () => `Te comparto *Pastillero*, una app gratuita para recordar medicamentos, recetas y citas médicas:\n${APP_URL}\n\nPara instalarla:\n• Android: ábrela en Chrome y toca "Instalar".\n• iPhone: ábrela en Safari → Compartir → "Agregar a inicio".`;
+function qrSheet() {
+  openSheet('Compartir Pastillero', `
+    <p style="margin-top:0;text-align:center">Pídele a la otra persona que <b>apunte la cámara de su teléfono</b> a este código y toque el link que aparece.</p>
+    <div style="max-width:260px;margin:6px auto 14px;padding:10px;background:#fff;border-radius:18px;border:1px solid var(--line)">${QR_SVG}</div>
+    <div style="display:grid;gap:10px">
+      <a class="btn pri" style="text-decoration:none" href="https://wa.me/?text=${encodeURIComponent(inviteText())}" target="_blank" rel="noopener">💬 Enviar por WhatsApp</a>
+      ${navigator.share ? '<button class="btn" id="qShare">📤 Compartir por otra app</button>' : ''}
+      <button class="btn ghost" id="qCopy">🔗 Copiar link</button></div>
+    <p class="small muted" style="text-align:center;margin-bottom:0">${APP_URL}</p>`, s => {
+    s.querySelector('#qShare') && (s.querySelector('#qShare').onclick = async () => { try { await navigator.share({ title: 'Pastillero', text: inviteText() }); } catch (e) { } });
+    s.querySelector('#qCopy').onclick = async () => { try { await navigator.clipboard.writeText(APP_URL); toast('Link copiado ✓'); } catch (e) { toast(APP_URL); } };
+  });
+}
+const isIOSSafari = () => isIOS() && !/CriOS|FxiOS|EdgiOS|GSA|Instagram|FBAN|FBAV|WhatsApp/i.test(navigator.userAgent);
+function installSheet() {
+  if (isStandalone() || !isMobile()) return;
+  let body;
+  if (isIOS() && !isIOSSafari()) {
+    body = `<p style="margin-top:0">Para instalar Pastillero en iPhone hay que abrir este link en <b>Safari</b> (la brújula azul).</p>
+      <button class="btn pri block" id="iCopy">🔗 Copiar link</button><p class="small muted">Luego abre Safari, pega el link en la barra de arriba y sigue los pasos.</p>`;
+  } else if (isIOS()) {
+    body = `<p style="margin-top:0">Son 3 toques:</p>
+      <div class="kv"><span class="k" style="font-size:22px">1</span><div class="grow">Toca <b>Compartir</b> abajo en la pantalla: el <b>cuadrado con una flecha hacia arriba</b> <span style="font-size:22px">⬆️</span></div></div>
+      <div class="kv"><span class="k" style="font-size:22px">2</span><div class="grow">Desliza hacia abajo y toca <b>"Agregar a inicio"</b> <span style="font-size:20px">➕</span></div></div>
+      <div class="kv"><span class="k" style="font-size:22px">3</span><div class="grow">Toca <b>"Agregar"</b>. Luego abre <b>Pastillero</b> desde el ícono nuevo en tu pantalla.</div></div>`;
+  } else if (deferredInstall) {
+    body = `<p style="margin-top:0">Instálala en tu teléfono para usarla como una app normal y recibir los avisos.</p>
+      <button class="btn pri block" id="iInstall" style="min-height:64px;font-size:20px">⬇️ Instalar Pastillero</button>`;
+  } else {
+    body = `<p style="margin-top:0">Para instalarla:</p>
+      <div class="kv"><span class="k" style="font-size:22px">1</span><div class="grow">Toca el menú <b>⋮</b> (arriba a la derecha).</div></div>
+      <div class="kv"><span class="k" style="font-size:22px">2</span><div class="grow">Toca <b>"Instalar app"</b> o <b>"Agregar a la pantalla principal"</b>.</div></div>`;
+  }
+  openSheet('Instala Pastillero', `<div style="text-align:center;margin-bottom:10px"><img src="icon-192.png" alt="" style="width:84px;height:84px;border-radius:20px"></div>${body}
+    <button class="btn ghost block" id="iLater" style="margin-top:14px">Ahora no, seguir en el navegador</button>`, s => {
+    s.dataset.install = '1';
+    s.querySelector('#iLater').onclick = () => { try { sessionStorage.setItem('instDismiss', '1'); } catch (e) { } closeSheet(); };
+    s.querySelector('#iInstall') && (s.querySelector('#iInstall').onclick = async () => { await doInstall(); closeSheet(); });
+    s.querySelector('#iCopy') && (s.querySelector('#iCopy').onclick = async () => { try { await navigator.clipboard.writeText(APP_URL); toast('Link copiado ✓'); } catch (e) { toast(APP_URL); } });
+  });
+}
+function maybeInstallSheet() {
+  let dismissed = false; try { dismissed = sessionStorage.getItem('instDismiss') === '1'; } catch (e) { }
+  if (!dismissed && !sheet.open) installSheet();
+}
+
 // ---------- instalación ----------
 let deferredInstall = null;
-window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); deferredInstall = e; if (view === 'hoy' || view === 'ajustes') render(); });
+window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); deferredInstall = e; if (sheet.open && sheet.dataset.install) installSheet(); else if (view === 'hoy' || view === 'ajustes') render(); });
 async function doInstall() { if (!deferredInstall) return; deferredInstall.prompt(); await deferredInstall.userChoice; deferredInstall = null; render(); }
 function installHint() {
   if (isStandalone()) return '';
@@ -2043,9 +2366,12 @@ try { navigator.storage && navigator.storage.persist && navigator.storage.persis
 render();
 if (qp.get('take') || qp.get('open')) { handleAction(qp.get('take') ? 'take' : 'open', qp.get('take') || qp.get('open')); history.replaceState(null, '', location.pathname); }
 
+setTimeout(maybeInstallSheet, 800);
+setTimeout(syncAll, 400);
+setInterval(() => { if (document.visibilityState === 'visible') syncAll(); }, 60000);
 tick();
 setInterval(() => { tick(); if (view === 'hoy' && !sheet.open) renderHoy(); }, 30000);
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { load(); logIdx = null; tick(); if (!sheet.open) render(); schedulePushSync(); } });
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { load(); logIdx = null; tick(); if (!sheet.open) render(); schedulePushSync(); syncAll(); } });
 schedulePushSync();
 </script>
 </body>

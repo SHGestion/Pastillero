@@ -1,5 +1,5 @@
 /* Pastillero — service worker: funciona sin conexión y maneja los toques en los avisos */
-const CACHE = 'pastillero-v15';
+const CACHE = 'pastillero-v17';
 const ASSETS = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png', './apple-touch-icon.png', './icon-maskable-512.png', './recordatorio.mp3'];
 
 self.addEventListener('install', e => {
@@ -66,6 +66,7 @@ self.addEventListener('push', e => {
     }
     for (const i of list) {
       shown[i.tag + '|' + i.at] = now;
+      if (i.check) { await showCheck(i); continue; }
       await self.registration.showNotification(i.title, {
         body: i.body, tag: i.tag, renotify, requireInteraction: !!i.key, data: { key: i.key || null },
         icon: 'icon-192.png', badge: 'icon-192.png', vibrate: [300, 120, 300, 120, 300],
@@ -76,3 +77,28 @@ self.addEventListener('push', e => {
     await kv('readwrite', s => s.put(shown, 'shown'));
   })());
 });
+
+// ---------- Verificación del cuidador: ¿la persona registró su toma? ----------
+const b64d = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+async function gunzip(u8) { const st = new Blob([u8]).stream().pipeThrough(new DecompressionStream('gzip')); return new Uint8Array(await new Response(st).arrayBuffer()); }
+async function showCheck(i) {
+  const c = i.check; let state = 'unknown', when = '';
+  try {
+    const key = await kv('readonly', s => s.get('gk:' + c.gid));
+    const r = await fetch(c.url + '/grp/' + c.gid, { cache: 'no-store' });
+    if (key && r.ok) {
+      const j = await r.json();
+      let u8 = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64d(j.iv) }, key, b64d(j.data)));
+      if (j.z) u8 = await gunzip(u8);
+      const B = JSON.parse(new TextDecoder().decode(u8)), tomb = B.tomb || {};
+      const l = (B.logs || []).find(x => x.key === c.key && !(tomb[x.id] >= (x.upd || 0)));
+      if (l && l.status === 'taken') { state = 'ok'; const d = new Date(l.takenAt); when = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); }
+      else if (l && l.status === 'skipped') state = 'skip';
+      else state = 'missing';
+    }
+  } catch (e) { state = 'unknown'; }
+  const base = { tag: i.tag, icon: 'icon-192.png', badge: 'icon-192.png', data: {} };
+  if (state === 'ok') return self.registration.showNotification(c.ok, { ...base, body: `Toma de las ${c.t} registrada a las ${when}`, silent: true });
+  if (state === 'skip') return self.registration.showNotification(i.title.replace('no ha registrado su remedio', 'omitió su remedio'), { ...base, body: i.body.replace('aún no está registrado', 'marcado como omitido') });
+  return self.registration.showNotification(i.title, { ...base, body: i.body + (state === 'unknown' ? ' (no se pudo verificar, sin conexión)' : ''), requireInteraction: true, vibrate: [300, 120, 300], renotify: true });
+}
