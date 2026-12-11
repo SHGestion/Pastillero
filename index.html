@@ -185,7 +185,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.4)}
 .switch input:checked{background:var(--pri)}
 .switch input:checked::after{left:25px}
 .quick{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
-.prof{display:flex;align-items:center;gap:12px;padding:12px 4px;border-bottom:1px solid var(--line)}
+.prof{display:flex;align-items:center;gap:8px;padding:12px 4px;border-bottom:1px solid var(--line);flex-wrap:wrap}
 .prof:last-child{border-bottom:0}
 .prof .av{width:36px;height:36px;border-radius:50%;background:var(--pri);color:var(--pri-ink);display:grid;place-items:center;font-weight:700}
 .toast{position:fixed;left:50%;bottom:calc(150px + env(safe-area-inset-bottom));transform:translateX(-50%) translateY(20px);
@@ -212,6 +212,29 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.4)}
 @keyframes sp{to{transform:rotate(360deg)}}
 .rev{border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:14px}
 textarea.in{min-height:80px;resize:vertical}
+.simple{padding-top:6px;text-align:center}
+.s-hello{font-size:30px;font-weight:800;margin-top:6px}
+.s-date{font-size:20px;color:var(--muted);margin-bottom:16px}
+.s-card{border-radius:24px;padding:22px 18px;margin:10px 0;border:2px solid var(--line);background:var(--card)}
+.s-now{border-color:var(--pri);box-shadow:0 0 0 4px var(--pri-soft)}
+.s-ok{background:var(--ok-soft);border-color:transparent;color:var(--ok)}
+.s-title{font-size:26px;font-weight:800;line-height:1.2}
+.s-time{font-size:54px;font-weight:800;font-variant-numeric:tabular-nums;line-height:1.1;margin:6px 0 10px;color:var(--ink)}
+.s-big{font-size:64px;line-height:1}
+.s-next{font-size:22px;margin-top:10px;color:var(--ink)}
+.s-med{display:flex;gap:14px;align-items:center;text-align:left;background:var(--bg);border-radius:18px;padding:12px;margin:10px 0;color:var(--ink)}
+.s-photo{width:84px;height:84px;border-radius:16px;flex:none;background:var(--line) center/cover no-repeat;display:grid;place-items:center;font-size:40px}
+.s-name{font-size:26px;font-weight:800;line-height:1.15}
+.s-qty{font-size:20px;color:var(--muted);margin-top:2px}
+.s-yes{width:100%;min-height:96px;border:0;border-radius:22px;background:#15803d;color:#fff;font-size:28px;font-weight:800;margin-top:12px;cursor:pointer;box-shadow:0 6px 18px rgba(21,128,61,.35)}
+.s-yes:active{transform:scale(.98)}
+.s-sum{font-size:20px;color:var(--muted);margin:14px 0}
+.s-exit{border:0;background:transparent;color:var(--muted);font-size:13px;padding:14px;margin-top:20px;user-select:none;-webkit-user-select:none;touch-action:none}
+.s-exit.holding{color:var(--pri);background:var(--pri-soft);border-radius:12px;transition:background 2s}
+.s-flash{position:fixed;inset:auto 20px 40% 20px;background:#15803d;color:#fff;font-size:28px;font-weight:800;text-align:center;padding:26px;border-radius:24px;z-index:60;box-shadow:0 10px 30px rgba(0,0,0,.3)}
+body.simple-on nav.tabs,body.simple-on .fab,body.simple-on .chip-profile{display:none}
+body.simple-on{padding-bottom:20px}
+.mphoto{width:56px;height:56px;border-radius:12px;flex:none;background:var(--line) center/cover no-repeat}
 .steps{margin:6px 0 0;padding-left:20px;font-size:15px}
 .steps li{margin:4px 0}
 select.in{appearance:auto}
@@ -432,6 +455,8 @@ function render() {
   $('#profileName').textContent = p.name; $('#profileAv').textContent = (p.name.trim()[0] || '?').toUpperCase();
   document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.v === view));
   $('#fab').hidden = view !== 'meds' && view !== 'citas'; document.body.className = 'v-' + view;
+  document.body.classList.toggle('simple-on', isSimple());
+  if (isSimple()) return renderSimple();
   ({ hoy: renderHoy, meds: renderMeds, citas: renderCitas, hist: renderHist, ajustes: renderAjustes })[view]();
 }
 
@@ -470,7 +495,7 @@ function nextDose() {
   let best = null;
   for (let i = 0; i < 8 && !best; i++) {
     const day = addDays(startOfDay(new Date()), i);
-    for (const m of myMeds()) for (const d of dosesForDay(m, day)) {
+    for (const m of myMeds()) for (const d of (m.stockOnly ? [] : dosesForDay(m, day))) {
       if (lm.has(d.key) || d.time.getTime() < now - 30 * 60000) continue;
       if (!best || d.time < best.time) best = d;
     }
@@ -488,7 +513,7 @@ function untilText(t) {
 function renderHoy() {
   const now = Date.now(), today = startOfDay(new Date()), isToday = +viewDay === +today;
   const meds = myMeds();
-  const doses = meds.flatMap(m => dosesForDay(m, viewDay)).sort((a, b) => a.time - b.time || a.med.name.localeCompare(b.med.name));
+  const doses = meds.filter(m => !m.stockOnly).flatMap(m => dosesForDay(m, viewDay)).sort((a, b) => a.time - b.time || a.med.name.localeCompare(b.med.name));
   let h = `<div class="daynav">
     <button class="iconbtn" id="prevDay" aria-label="Día anterior"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M15 6l-6 6 6 6"/></svg></button>
     <div style="text-align:center"><div class="t">${isToday ? 'Hoy' : esc(fmtDayLong(viewDay))}</div><div class="s">${isToday ? esc(fmtDayLong(viewDay)) : '<a href="#" id="goToday" style="color:var(--pri)">Volver a hoy</a>'}</div></div>
@@ -518,7 +543,7 @@ function renderHoy() {
     const late = pendingToday.filter(d => now - d.time.getTime() > 30 * 60000).length;
     if (nd) {
       // todas las tomas pendientes a esa misma hora
-      const lm = logMap(), grp = myMeds().flatMap(m => dosesForDay(m, startOfDay(nd.time)))
+      const lm = logMap(), grp = myMeds().filter(m => !m.stockOnly).flatMap(m => dosesForDay(m, startOfDay(nd.time)))
         .filter(d => +d.time === +nd.time && !lm.has(d.key)).sort((a, b) => a.med.name.localeCompare(b.med.name));
       const big = grp.length === 1;
       h += `<div class="hero"><div class="k">${nd.time.getTime() <= now ? 'Toca ahora' : 'Próxima toma'} · ${esc(nd.t)}${grp.length > 1 ? ` · ${grp.length} medicamentos` : ''}</div>
@@ -618,9 +643,10 @@ function renderMeds() {
     const ru = st.r && st.r.days != null ? st.r.days : null;
     const pct = ru == null ? 100 : Math.max(3, Math.min(100, ru / 30 * 100));
     h += `<div class="card med ${m.active ? '' : 'off'}">
-      <div class="row"><span class="dot" style="background:${esc(m.color)};width:14px;height:14px"></span>
+      <div class="row">${m.photoId ? `<div class="mphoto" data-photo="${m.photoId}"></div>` : `<span class="dot" style="background:${esc(m.color)};width:14px;height:14px"></span>`}
         <div class="grow"><div class="nm">${esc(m.name)}${m.dose ? ` <span class="muted" style="font-weight:500">${esc(m.dose)}</span>` : ''}</div>
-        <div class="sch">${m.active ? esc(qty(m.perDose, m.unit)) + ' · ' + esc(scheduleText(m)) : 'Pausado'}</div></div></div>
+        <div class="sch">${m.active ? esc(qty(m.perDose, m.unit)) + ' · ' + esc(scheduleText(m)) : 'Pausado'}</div>
+        ${m.stockOnly && m.active ? '<div class="small" style="margin-top:2px"><span class="tag pend">📦 Solo stock · se descuenta automáticamente</span></div>' : ''}</div></div>
       ${m.notes ? `<div class="small muted" style="margin-top:6px">${esc(m.notes)}</div>` : ''}
       ${m.endDate ? `<div class="small muted" style="margin-top:4px">Tratamiento hasta ${esc(fmtDayShort(parseYmd(m.endDate)))}</div>` : ''}
       ${m.recetaId && recetaById(m.recetaId) ? (() => { const rr = recetaById(m.recetaId), rs = recetaStatus(rr); return `<div class="small" data-rec="${rr.id}" style="margin-top:4px;cursor:pointer;${rs.level === 'bad' ? 'color:var(--bad)' : rs.level === 'warn' ? 'color:var(--warn)' : 'color:var(--muted)'}">📄 Receta: ${esc(rs.text)} ›</div>`; })() : ''}
@@ -632,7 +658,7 @@ function renderMeds() {
         <button class="btn sm ghost" data-edit="${m.id}">Editar</button>
       </div></div>`;
   }
-  $('#view').innerHTML = h; bindMedsSeg();
+  $('#view').innerHTML = h; bindMedsSeg(); bindPhotos($('#view'));
   document.querySelectorAll('[data-rec]').forEach(el => el.onclick = () => recetaSheet(el.dataset.rec));
   $('#addFirst') && ($('#addFirst').onclick = () => medForm());
   document.querySelectorAll('[data-refill]').forEach(b => b.onclick = () => refillSheet(b.dataset.refill));
@@ -700,6 +726,10 @@ function medForm(id, preset) {
       <div class="row"><input class="in" type="number" inputmode="numeric" min="1" max="60" id="fAlert" value="${esc(m.alertDays ?? 5)}" style="max-width:110px"><span>días</span></div></div>
     <div class="field"><label class="l">Indicaciones</label><input class="in" id="fNotes" value="${esc(m.notes)}" placeholder="Ej: con el desayuno, en ayunas…"></div>
     <div class="field"><label class="l">Color</label><div class="colors" id="fColor">${COLORS.map(c => `<button type="button" data-c="${c}" style="background:${c}" class="${c === m.color ? 'on' : ''}" aria-label="Color"></button>`).join('')}</div></div>
+    <div class="field switch"><div><div style="font-weight:600">Solo controlar stock</div><div class="small muted">Sin avisos ni registro de tomas: el stock se descuenta solo según la frecuencia y te avisa cuando queda poco.</div></div><input type="checkbox" id="fStockOnly" ${m.stockOnly ? 'checked' : ''}></div>
+    <div class="field"><label class="l">Foto del remedio (opcional)</label><div class="row"><div class="mphoto" id="fPhotoPrev" ${m.photoId ? `data-photo="${m.photoId}"` : ''}></div>
+      <label class="btn sm ghost">📷 ${m.photoId ? 'Cambiar foto' : 'Tomar foto de la caja o pastilla'}<input type="file" id="fPhoto" accept="image/*" hidden></label></div>
+      <div class="hint">Ayuda a reconocerlo, sobre todo en el modo simple.</div></div>
     <div class="field switch"><div><div style="font-weight:600">Activo</div><div class="small muted">Desactívalo para pausar sin borrar el historial</div></div><input type="checkbox" id="fActive" ${m.active ? 'checked' : ''}></div>
     <button class="btn pri block" id="fSave">${ed ? 'Guardar cambios' : 'Agregar medicamento'}</button>
     ${ed ? '<button class="btn bad block" id="fDel" style="margin-top:12px">Eliminar medicamento</button>' : ''}`;
@@ -734,6 +764,12 @@ function medForm(id, preset) {
     s.querySelectorAll('#fType button').forEach(b => b.onclick = () => { sch.type = b.dataset.t; drawSched(); });
     s.querySelectorAll('#fColor button').forEach(b => b.onclick = () => { m.color = b.dataset.c; s.querySelectorAll('#fColor button').forEach(x => x.classList.toggle('on', x === b)); });
     drawSched();
+    bindPhotos(s);
+    s.querySelector('#fPhoto').onchange = async e => {
+      const file = e.target.files[0]; if (!file) return;
+      try { const f = await prepFile(file); const fid = uid(); await files.put(fid, f.data); m.photoId = fid; const pv = s.querySelector('#fPhotoPrev'); pv.style.backgroundImage = `url("${f.data}")`; toast('Foto lista; se guarda al guardar el medicamento'); }
+      catch (err) { toast(err.message || 'No se pudo usar la foto'); }
+    };
 
     s.querySelector('#fSave').onclick = () => {
       const g = id => s.querySelector(id);
@@ -755,7 +791,9 @@ function medForm(id, preset) {
       if (end && end < start) return toast('La fecha “Hasta” es anterior a “Desde”');
       const data = { name: nm, dose: g('#fDose').value.trim(), unit: g('#fUnit').value, perDose: per, stock,
         color: m.color, schedule: sch, startDate: start, endDate: end, notes: g('#fNotes').value.trim(),
-        active: g('#fActive').checked, alertDays: Math.max(1, parseInt(g('#fAlert').value) || 5) };
+        active: g('#fActive').checked, stockOnly: g('#fStockOnly').checked, photoId: m.photoId || '', alertDays: Math.max(1, parseInt(g('#fAlert').value) || 5) };
+      if (data.stockOnly) data.autoFrom = (ed && ed.stockOnly && ed.autoFrom) || Date.now();
+      if (ed && ed.photoId && ed.photoId !== data.photoId) { const old = ed.photoId; setTimeout(() => files.del(old).catch(() => { }), 0); }
       if (ed) Object.assign(ed, data); else S.meds.push({ id: uid(), profileId: S.active, created: new Date().toISOString(), ...(m.recetaId ? { recetaId: m.recetaId, recetaItem: m.recetaItem } : {}), ...data });
       if (ed) resetStockNotice(ed);
       save(); closeSheet(); toast(ed ? 'Cambios guardados' : 'Medicamento agregado'); render();
@@ -773,7 +811,7 @@ function medForm(id, preset) {
 function histRows(days) {
   // devuelve [{day, items:[{time, med, status, scheduled, takenAt}]}]
   const now = Date.now(), out = [], lm = logMap();
-  const meds = myMeds().filter(m => !histFilter || m.id === histFilter);
+  const meds = myMeds().filter(m => !m.stockOnly && (!histFilter || m.id === histFilter));
   const medIds = new Set(meds.map(m => m.id));
   for (let i = 0; i < days; i++) {
     const day = addDays(startOfDay(new Date()), -i), ds = ymd(day), items = [];
@@ -873,6 +911,7 @@ function renderAjustes() {
   <h2>Personas en este teléfono</h2><div class="card pad">
     <div class="d small muted" style="margin-bottom:6px">Útil si llevas también los medicamentos de un familiar. Cada persona tiene sus propios medicamentos, citas e historial.</div>
     ${S.profiles.map(p => `<div class="prof"><div class="av">${esc((p.name.trim()[0] || '?').toUpperCase())}</div><div class="grow"><b>${esc(p.name)}</b><div class="small muted">${S.meds.filter(m => m.profileId === p.id).length} medicamentos${p.id === S.active ? ' · activa' : ''}</div></div>
+      <button class="btn sm ${p.simple ? 'pri' : 'ghost'}" data-simple="${p.id}">${p.simple ? '✓ Modo simple' : 'Modo simple'}</button>
       <button class="btn sm ghost" data-ren="${p.id}">Renombrar</button>${S.profiles.length > 1 ? `<button class="iconbtn" data-delp="${p.id}" aria-label="Eliminar">✕</button>` : ''}</div>`).join('')}
     <button class="btn sm" id="aAddP" style="margin-top:12px">+ Agregar persona</button></div>
 
@@ -906,6 +945,13 @@ function renderAjustes() {
   $('#aImp').onclick = () => $('#aFile').click();
   $('#aFile').onchange = importBackup;
   $('#aAddP').onclick = () => profileNameSheet();
+  document.querySelectorAll('[data-simple]').forEach(b => b.onclick = async () => {
+    const p = S.profiles.find(x => x.id === b.dataset.simple);
+    if (!p.simple) {
+      if (!await confirmBox('Modo simple', `Al abrir la app con <b>${esc(p.name)}</b> se mostrará solo una pantalla grande con el remedio que toca y un botón <b>“Sí, ya me lo tomé”</b>.<br><br>Para volver al modo completo: <b>mantén presionado</b> el texto pequeño al final de la pantalla por 2 segundos.<br><br>Ideal para dejar en el teléfono de un adulto mayor, con su persona activa.`, 'Activar')) return render();
+      p.simple = true; S.active = p.id; simpleOverride = false; save(); setView('hoy');
+    } else { p.simple = false; save(); render(); }
+  });
   document.querySelectorAll('[data-ren]').forEach(b => b.onclick = () => profileNameSheet(b.dataset.ren));
   document.querySelectorAll('[data-delp]').forEach(b => b.onclick = async () => {
     const p = S.profiles.find(x => x.id === b.dataset.delp);
@@ -991,7 +1037,7 @@ function buildICS(meds) {
         rrule ? `RRULE:${rrule}${until}` : '', `SUMMARY:${icsEsc(summary)}`, m.notes ? `DESCRIPTION:${icsEsc(m.notes)}` : '',
         'BEGIN:VALARM', 'ACTION:DISPLAY', `DESCRIPTION:${icsEsc('Tomar ' + m.name)}`, 'TRIGGER:PT0S', 'END:VALARM', 'END:VEVENT');
     };
-    if (s.type === 'daily' || (s.type === 'hours' && 24 % s.everyHours === 0)) {
+    if (m.stockOnly) { /* solo stock: sin alarmas de toma */ } else if (s.type === 'daily' || (s.type === 'hours' && 24 % s.everyHours === 0)) {
       const times = s.type === 'daily' ? s.times : scheduleTimes({ ...m, startDate: '' }, today);
       times.forEach(t => ev(atTime(start, t), 'FREQ=DAILY', t.replace(':', '')));
     } else if (s.type === 'weekly') {
@@ -1101,12 +1147,13 @@ async function notify(title, body, tag, data) {
   } catch (e) { try { new Notification(title, { body, tag }); } catch (_) { } }
 }
 function tick() {
+  autoStock();
   const now = Date.now(), today = startOfDay(new Date()), lm = logMap();
   let changed = false;
   const multi = S.profiles.length > 1;
   for (const m of S.meds) {
     const who = multi ? ` (${(S.profiles.find(p => p.id === m.profileId) || {}).name})` : '';
-    for (const d of dosesForDay(m, today)) {
+    for (const d of (m.stockOnly ? [] : dosesForDay(m, today))) {
       if (lm.has(d.key)) continue;
       const late = now - d.time.getTime();
       if (late < 0 || late > 3 * 3600000) continue;
@@ -1528,6 +1575,69 @@ function icsAppts(L, stamp, fmt) {
   }
 }
 
+// ---------- SOLO STOCK (descuento automático) ----------
+function autoStock() {
+  const now = Date.now(); let changed = false;
+  for (const m of S.meds) {
+    if (!m.stockOnly || !m.active) continue;
+    const from = m.autoFrom || now;
+    if (from >= now) { if (!m.autoFrom) { m.autoFrom = now; changed = true; } continue; }
+    let used = 0;
+    for (let d = startOfDay(new Date(from)); d <= now; d = addDays(d, 1))
+      for (const x of dosesForDay(m, d)) { const t = x.time.getTime(); if (t > from && t <= now) used += Number(m.perDose) || 0; }
+    if (used) m.stock = Math.max(0, Math.round((Number(m.stock) - used) * 100) / 100);
+    m.autoFrom = now; changed = true;
+  }
+  if (changed) saveQuiet();
+}
+
+// ---------- FOTO DEL MEDICAMENTO ----------
+async function setThumb(el, fid) { try { const d = await files.get(fid); if (d) el.style.backgroundImage = `url("${d}")`; } catch (e) { } }
+function bindPhotos(root) { (root || document).querySelectorAll('[data-photo]').forEach(el => setThumb(el, el.dataset.photo)); }
+
+// ---------- MODO SIMPLE (adulto mayor) ----------
+let simpleOverride = false;
+const isSimple = () => !!(profile() && profile().simple) && !simpleOverride;
+function renderSimple() {
+  const now = Date.now(), today = startOfDay(new Date()), lm = logMap(), p = profile();
+  const meds = myMeds().filter(m => m.active && !m.stockOnly);
+  const doses = meds.flatMap(m => dosesForDay(m, today)).sort((a, b) => a.time - b.time);
+  // tomas que tocan ahora: desde 30 min antes, sin registrar
+  const pend = doses.filter(d => !lm.has(d.key) && d.time.getTime() - EARLY_MIN * 60000 <= now);
+  const groupT = pend.length ? pend[0].t : null;
+  const due = pend.filter(d => d.t === groupT || now - d.time.getTime() > 0);
+  const next = doses.find(d => !lm.has(d.key) && d.time.getTime() - EARLY_MIN * 60000 > now)
+    || (() => { for (let i = 1; i < 4; i++) { const n = meds.flatMap(m => dosesForDay(m, addDays(today, i))).sort((a, b) => a.time - b.time)[0]; if (n) return n; } return null; })();
+  const taken = doses.filter(d => lm.get(d.key) && lm.get(d.key).status === 'taken').length;
+  const medBox = d => `<div class="s-med">${d.med.photoId ? `<div class="s-photo" data-photo="${d.med.photoId}"></div>` : `<div class="s-photo" style="background:${esc(d.med.color)}">💊</div>`}
+    <div class="grow"><div class="s-name">${esc(d.med.name)}</div><div class="s-qty">${esc(qty(d.med.perDose, d.med.unit))}${d.med.notes ? '<br>' + esc(d.med.notes) : ''}</div></div></div>`;
+  let h = `<div class="simple"><div class="s-hello">Hola, ${esc(p.name)}</div><div class="s-date">${esc(fmtDayLong(new Date()).replace(/^./, c => c.toUpperCase()))}</div>`;
+  if (due.length) {
+    h += `<div class="s-card s-now"><div class="s-title">💊 Es hora de tu${due.length > 1 ? 's' : ''} remedio${due.length > 1 ? 's' : ''}</div><div class="s-time">${esc(due[0].t)}</div>
+      ${due.map(medBox).join('')}
+      <button class="s-yes" id="sYes">✓ SÍ, YA ME ${due.length > 1 ? 'LOS' : 'LO'} TOMÉ</button></div>`;
+  } else if (next) {
+    h += `<div class="s-card s-ok"><div class="s-big">✓</div><div class="s-title">${taken ? '¡Muy bien! Estás al día.' : 'Por ahora no te toca nada.'}</div>
+      <div class="s-next">Tu próximo remedio es ${+startOfDay(next.time) === +today ? 'hoy' : dayDiff(new Date(), next.time) === 1 ? 'mañana' : fmtDayLong(next.time)} a las</div><div class="s-time">${esc(next.t)}</div>
+      ${meds.flatMap(m => dosesForDay(m, startOfDay(next.time))).filter(d => d.t === next.t).map(medBox).join('')}</div>`;
+  } else h += `<div class="s-card s-ok"><div class="s-title">No hay remedios programados.</div></div>`;
+  h += `<div class="s-sum">Hoy: ${taken} de ${doses.length} tomados</div>
+    <button class="s-exit" id="sExit">Mantén presionado para salir del modo simple</button></div>`;
+  $('#view').innerHTML = h; bindPhotos($('#view'));
+  $('#sYes') && ($('#sYes').onclick = () => {
+    stopSound(); unlockAudio();
+    for (const d of due) takeDose(d.key, new Date());
+    try { navigator.vibrate && navigator.vibrate(120); } catch (e) { }
+    renderSimple();
+    const el = document.createElement('div'); el.className = 's-flash'; el.textContent = '✓ ¡Listo! Quedó anotado'; document.body.appendChild(el); setTimeout(() => el.remove(), 2200);
+  });
+  let hold = null; const ex = $('#sExit');
+  const start = () => { ex.classList.add('holding'); hold = setTimeout(() => { simpleOverride = true; ex.classList.remove('holding'); setView('hoy'); toast('Modo completo (el modo simple vuelve al reabrir la app)'); }, 2000); };
+  const stop = () => { clearTimeout(hold); ex.classList.remove('holding'); };
+  ex.addEventListener('pointerdown', start); ['pointerup', 'pointerleave', 'pointercancel'].forEach(t => ex.addEventListener(t, stop));
+  ex.oncontextmenu = e => e.preventDefault();
+}
+
 // ---------- RECETAS ----------
 let medsTab = 'meds', showArch = false;
 const myRecetas = () => S.recetas.filter(r => r.profileId === S.active);
@@ -1800,7 +1910,7 @@ function upcomingItems() {
   const today = startOfDay(new Date());
   for (const m of S.meds) {
     if (!m.active) continue;
-    for (let i = 0; i < 8; i++) for (const d of dosesForDay(m, addDays(today, i))) {
+    for (let i = 0; i < 8; i++) for (const d of (m.stockOnly ? [] : dosesForDay(m, addDays(today, i)))) {
       if (lm.has(d.key)) continue;
       const t = d.time.getTime(), w = who(m.profileId);
       if (t > now && t <= end) out.push({ at: t, title: `💊 ${m.name}${w}`, body: `${qty(m.perDose, m.unit)}${m.dose ? ' de ' + m.dose : ''} · ${d.t}${m.notes ? ' · ' + m.notes : ''}`, tag: d.key, key: d.key });
